@@ -8,8 +8,10 @@ import asyncio
 import hashlib
 import logging
 import re
+from dataclasses import dataclass
 from io import BytesIO
 
+import aiohttp
 import nextcord
 from nextcord.errors import NotFound
 
@@ -28,7 +30,7 @@ MAX_DOWNLOAD_TRIES = 8        # неудачных скачиваний за в�
 SEND_TIMEOUT = 180.0
 DISCORD_MAX_FILES = 10        # Discord принимает максимум 10 вложений в сообщении
 TG_DOWNLOAD_CONCURRENCY = 4   # файлы альбома Telegram качаются параллельно
-DISCORD_HISTORY_TIMEOUT = 8.0
+DISCORD_HISTORY_TIMEOUT = 45.0  # ожидание одной страницы, а не всего канала
 _BOORU_NAMES = {source.name.lower(): source.name
                 for source in (sources.Gelbooru, sources.Safebooru, sources.Konachan)}
 _BOORU_ATTACHMENT = re.compile(r"([a-z]+)_([0-9]+)\.[a-zA-Z0-9]+")
@@ -139,29 +141,55 @@ async def send_first_fitting(memory: ShownMemory, interaction, scope: str, candi
 
 
 # ── Booru ─────────────────────────────────────────────────────────────────────
+@dataclass
+class HistoryProgress:
+    scanned: int = 0
+    restored: int = 0
+    error: str = ""
+    timed_out: bool = False
+
+    def summary(self) -> str:
+        return f"Прочитано сообщений: {self.scanned}. Восстановлено ID: {self.restored}."
+
+
 async def recover_booru_history(memory: ShownMemory, channel, scope: str,
-                                bot_id: int, application_id: int) -> bool:
+                                bot_id: int, application_id: int, *,
+                                permissions=None, progress: HistoryProgress | None = None) -> bool:
     """Дочитать публикации бота от последнего сохранённого сообщения до конца канала."""
-    guild = getattr(channel, "guild", None)
-    member = getattr(guild, "me", None)
-    if member is not None:
-        if not channel.permissions_for(member).read_message_history:
-            logger.warning("[anti-repeat] нет права читать историю Discord %s", scope)
-            return False
+    if progress is None:
+        progress = HistoryProgress()
+    progress.error = ""
+    progress.timed_out = False
+    member = getattr(getattr(channel, "guild", None), "me", None)
+    if permissions is None and member is not None:
+        permissions = channel.permissions_for(member)
+    if permissions is not None and not (getattr(permissions, "view_channel", True)
+                                        and permissions.read_message_history):
+        progress.error = ("В этом канале боту нужны права «Просматривать канал» и "
+                          "«Читать историю сообщений». Проверь настройки самого канала.")
+        logger.warning("[anti-repeat] нет права читать историю Discord %s", scope)
+        return False
     uids = set()
     # Без явного курсора nextcord 3.2.0 повторяет первую сотню сообщений.
     # Начинаем с самого старого, чтобы один ID служил и для Next, и для рестарта.
     last_message_id = memory.history_checkpoint(scope)
     scanned = 0
-    restored = 0
+    loop = asyncio.get_running_loop()
+
+    def save_page():
+        progress.restored += memory.remember_many(scope, uids, discord_after=last_message_id)
+        uids.clear()
+
     try:
-        async with asyncio.timeout(DISCORD_HISTORY_TIMEOUT):
+        async with asyncio.timeout(DISCORD_HISTORY_TIMEOUT) as timer:
             async for message in channel.history(limit=None, after=nextcord.Object(id=last_message_id),
                                                  oldest_first=True):
                 if message.id <= last_message_id:
                     logger.warning("[anti-repeat] Discord повторил страницу истории %s", scope)
+                    progress.error = "Discord вернул повторную страницу истории. Сверка остановлена."
                     return False
                 scanned += 1
+                progress.scanned += 1
                 last_message_id = message.id
                 if message.author.id == bot_id or message.webhook_id == application_id:
                     for attachment in message.attachments:
@@ -176,17 +204,28 @@ async def recover_booru_history(memory: ShownMemory, channel, scope: str,
                             site, post_id = match.groups()
                             uids.add(f"{site}:{post_id}")
                 if scanned % 100 == 0:
-                    restored += memory.remember_many(scope, uids, discord_after=last_message_id)
-                    uids.clear()
-    except (nextcord.HTTPException, TimeoutError) as error:
+                    save_page()
+                    timer.reschedule(loop.time() + DISCORD_HISTORY_TIMEOUT)
+                    if scanned % 1000 == 0:
+                        logger.info("[anti-repeat] сверка %s: %s", scope, progress.summary())
+    except (nextcord.HTTPException, TimeoutError, aiohttp.ClientError) as error:
         if scanned % 100:
-            memory.remember_many(scope, uids, discord_after=last_message_id)
-        logger.warning("[anti-repeat] не удалось прочитать историю Discord %s: %s", scope, error)
+            save_page()
+        if isinstance(error, TimeoutError):
+            progress.timed_out = True
+            progress.error = "Таймаут чтения страницы Discord. Прогресс сохранён."
+        elif isinstance(error, nextcord.HTTPException):
+            progress.error = f"Discord не отдал историю (HTTP {error.status}, код {error.code})."
+            if error.status == 403:
+                progress.error += " Проверь доступ бота к этому каналу и его истории."
+        else:
+            progress.error = "Прервалось соединение с Discord. Прогресс сохранён."
+        logger.warning("[anti-repeat] %s %s: %s %s after=%s", scope, type(error).__name__,
+                       progress.error, progress.summary(), last_message_id)
         return False
     if scanned % 100:
-        restored += memory.remember_many(scope, uids, discord_after=last_message_id)
-    logger.info("[anti-repeat] история Discord %s: прочитано %d сообщений, восстановлено %d ID",
-                scope, scanned, restored)
+        save_page()
+    logger.info("[anti-repeat] история Discord %s: %s", scope, progress.summary())
     return True
 
 

@@ -40,6 +40,7 @@ class Interaction:
                                         send_autocomplete=AsyncMock(), is_done=lambda: True)
         self.followup = SimpleNamespace(send=AsyncMock(return_value=SimpleNamespace(edit=AsyncMock())))
         self.message = SimpleNamespace(edit=AsyncMock())
+        self.edit_original_message = AsyncMock()
         self.delete_original_message = AsyncMock()
 
 
@@ -54,10 +55,18 @@ class FeatureTests(unittest.IsolatedAsyncioTestCase):
         diagnostics._locks.clear()
         diagnostics._searches.clear()
         self.previous_memory = bot.memory
+        self.history_state = patch.multiple(bot, _history_tasks={}, _history_progress={},
+                                            _recovered_booru_channels=set())
+        self.history_state.start()
         bot.memory = ShownMemory(os.path.join(self.tmp.name, "shown.sqlite3"))
         self.source = sources.Gelbooru(None, None)
 
     async def asyncTearDown(self):
+        tasks = list(bot._history_tasks.values())
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        self.history_state.stop()
         search.clear_search_cache()
         bot.memory.close()
         bot.memory = self.previous_memory
@@ -312,7 +321,118 @@ class FeatureTests(unittest.IsolatedAsyncioTestCase):
         find.assert_not_awaited()
         interaction.channel.history.assert_not_called()
         self.assertTrue(interaction.followup.send.call_args.kwargs["ephemeral"])
+        self.assertIn("Читать историю", interaction.followup.send.call_args.args[0])
+        self.assertNotIn("view", interaction.followup.send.call_args.kwargs)
+
+    async def test_history_timeout_is_per_page_not_whole_scan(self):
+        scope = "discord:1:100"
+        async def pages(**kwargs):
+            for page in range(4):
+                await asyncio.sleep(.10)
+                for i in range(1, 101):
+                    yield SimpleNamespace(id=page * 100 + i, author=SimpleNamespace(id=99),
+                                          webhook_id=None)
+
+        with patch.object(delivery, "DISCORD_HISTORY_TIMEOUT", .30):
+            self.assertTrue(await delivery.recover_booru_history(
+                bot.memory, SimpleNamespace(history=pages), scope, 80, 80))
+        self.assertEqual(bot.memory.history_checkpoint(scope), 400)
+
+    async def test_timeout_auto_resumes_then_sends_without_next(self):
+        interaction = Interaction()
+        interaction.application_id = 80
+        scope = "discord:1:100"
+        calls = []
+
+        async def history(*, after, **kwargs):
+            calls.append(after.id)
+            if len(calls) == 1:
+                yield SimpleNamespace(id=41, author=SimpleNamespace(id=80), webhook_id=80,
+                                      attachments=[SimpleNamespace(filename="gelbooru_1.png")], embeds=[])
+                raise TimeoutError()
+            yield SimpleNamespace(id=42, author=SimpleNamespace(id=99), webhook_id=None)
+
+        interaction.channel.history = history
+        with (patch.object(bot.bot._connection, "user", SimpleNamespace(id=80)),
+              patch("search.fetch_page", AsyncMock(side_effect=[([post(1), post(2)], 2),
+                                                                ([], 2), ([], 2), ([], 2)])),
+              patch("bot_gelbooru.random.random", return_value=.10),
+              patch("delivery.build_booru_payload", AsyncMock(return_value=({"content": "ok"}, ""))) as build):
+            await bot.run_booru_search(interaction, ("1girl",), self.source, bot.CooldownManager(5, 30))
+        self.assertEqual(calls, [0, 41])
+        self.assertIn(scope, bot._recovered_booru_channels)
+        self.assertEqual(bot._history_progress[scope].scanned, 2)
+        self.assertEqual(bot._history_progress[scope].restored, 1)
+        self.assertEqual(build.await_args.args[1]["id"], 2)
         interaction.followup.send.call_args.kwargs["view"].stop()
+
+    async def test_stalled_history_stops_after_retry_and_reports_timeout(self):
+        interaction = Interaction()
+        interaction.application_id = 80
+        calls = []
+
+        async def history(**kwargs):
+            calls.append(kwargs["after"].id)
+            await asyncio.sleep(10)
+            yield None
+
+        interaction.channel.history = history
+        with (patch.object(bot.bot._connection, "user", SimpleNamespace(id=80)),
+              patch.object(delivery, "DISCORD_HISTORY_TIMEOUT", .02)):
+            self.assertFalse(await bot.ensure_history(interaction, "discord:1:100", False))
+        self.assertEqual(calls, [0, 0])
+        message = interaction.followup.send.call_args.args[0]
+        self.assertIn("Таймаут", message)
+        self.assertNotIn("прав", message)
+        self.assertNotIn("Next", message)
+        self.assertFalse(bot._recovered_booru_channels)
+
+    async def test_long_sync_is_shared_and_continues_in_background(self):
+        scope = "discord:1:100"
+        interaction = Interaction()
+        interaction.application_id = 80
+        release = asyncio.Event()
+        calls = []
+
+        async def history(**kwargs):
+            calls.append(kwargs["after"].id)
+            await release.wait()
+            yield SimpleNamespace(id=33, author=SimpleNamespace(id=99), webhook_id=None)
+
+        interaction.channel.history = history
+        with (patch.object(bot.bot._connection, "user", SimpleNamespace(id=80)),
+              patch.object(bot, "HISTORY_FOREGROUND_SECONDS", .12),
+              patch.object(bot, "HISTORY_PROGRESS_SECONDS", .02)):
+            self.assertFalse(await bot.ensure_history(interaction, scope, False))
+            self.assertIn("в фоне", interaction.followup.send.call_args.args[0])
+            self.assertTrue(interaction.edit_original_message.await_count)
+            self.assertIn(scope, bot._history_tasks)
+            release.set()
+            self.assertTrue(await bot.ensure_history(interaction, scope, False))
+        self.assertEqual(calls, [0])
+        self.assertIn(scope, bot._recovered_booru_channels)
+        self.assertFalse(bot._history_tasks)
+
+    async def test_history_uses_resolved_permissions_and_reports_http_status(self):
+        interaction = Interaction()
+        interaction.application_id = 80
+        interaction.channel.guild = SimpleNamespace(me=object())
+        interaction.channel.permissions_for = lambda _: SimpleNamespace(read_message_history=False)
+        interaction.app_permissions = SimpleNamespace(view_channel=True, read_message_history=True)
+        response = SimpleNamespace(status=403, reason="Forbidden")
+
+        async def history(**kwargs):
+            raise nextcord.Forbidden(response, {"code": 50013, "message": "secret message"})
+            yield None
+
+        interaction.channel.history = history
+        with patch.object(bot.bot._connection, "user", SimpleNamespace(id=80)):
+            self.assertFalse(await bot.ensure_history(interaction, "discord:1:100", False))
+        message = interaction.followup.send.call_args.args[0]
+        self.assertIn("HTTP 403", message)
+        self.assertIn("50013", message)
+        self.assertNotIn("secret message", message)
+        self.assertNotIn("Next", message)
 
     async def test_gelbooru_rolls_again_on_next_and_keeps_score_cursor(self):
         requests = []
@@ -665,11 +785,18 @@ class FeatureTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_status_command_reply_is_private(self):
         interaction = Interaction(owner=99)
+        bot._history_progress["discord:1:100"] = delivery.HistoryProgress(scanned=2350, restored=151)
+        bot._recovered_booru_channels.add("discord:1:100")
         states = diagnostics.Health("ok", 1, time.monotonic())
         with patch("diagnostics.probe", AsyncMock(return_value=states)):
             await bot.status_command.callback(interaction)
         self.assertTrue(interaction.response.defer.call_args.kwargs["ephemeral"])
         self.assertTrue(interaction.followup.send.call_args.kwargs["ephemeral"])
+        embed = interaction.followup.send.call_args.kwargs["embed"]
+        history = next(f.value for f in embed.fields if f.name.startswith("История повторов"))
+        self.assertIn("сверена", history)
+        self.assertIn("2350", history)
+        self.assertIn("151", history)
 
 
 class HistorySQLTests(unittest.TestCase):

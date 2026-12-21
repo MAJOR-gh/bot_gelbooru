@@ -31,13 +31,17 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(na
                     datefmt="%Y-%m-%d %H:%M:%S")
 logger = logging.getLogger("gelbooru_bot")
 
-VERSION = "3.6.0"
+VERSION = "3.6.1"
 POPULAR_SHARE = 0.30
 KANZAKI_HIDERI_IMAGE = os.path.join(config.BASE_DIR, "assets", "kanzaki_hideri.jpg")
 
 memory = ShownMemory(os.path.join(config.data_dir(), "shown.sqlite3"),
                      legacy_path=os.path.join(config.data_dir(), "recent_shown.json"))
 _recovered_booru_channels: set[str] = set()
+_history_tasks: dict[str, asyncio.Task] = {}
+_history_progress: dict[str, delivery.HistoryProgress] = {}
+HISTORY_FOREGROUND_SECONDS = 180.0
+HISTORY_PROGRESS_SECONDS = 8.0
 GELBOORU = sources.Gelbooru(config.GELBOORU_API_KEY, config.GELBOORU_USER_ID)
 KONACHAN = sources.Konachan()
 SAFEBOORU = sources.Safebooru()
@@ -180,6 +184,63 @@ async def send_next_panel(interaction, tags, source, cooldown, nsfw, status=""):
         raise
 
 
+async def _sync_channel(scope, channel, bot_id, application_id, permissions, progress):
+    """Одна сверка на канал. Не храним интеракцию в фоновой задаче."""
+    try:
+        for attempt in range(2):
+            if await delivery.recover_booru_history(
+                    memory, channel, scope, bot_id, application_id,
+                    permissions=permissions, progress=progress):
+                _recovered_booru_channels.add(scope)
+                return
+            if not progress.timed_out or attempt:
+                return
+            logger.info("[anti-repeat] автоматически продолжаю сверку %s с сохранённого ID", scope)
+    except Exception:
+        progress.error = "Ошибка сверки истории. Подробности в логе [anti-repeat]."
+        logger.exception("[anti-repeat] ошибка сверки %s", scope)
+    finally:
+        _history_tasks.pop(scope, None)
+
+
+async def ensure_history(interaction, scope, from_next):
+    if scope in _recovered_booru_channels or bot.user is None:
+        return True
+    channel = interaction.channel
+    if not callable(getattr(channel, "history", None)):
+        channel = await bot.fetch_channel(interaction.channel_id)
+    if scope in _recovered_booru_channels:
+        return True
+    task = _history_tasks.get(scope)
+    if task is None:
+        progress = _history_progress[scope] = delivery.HistoryProgress()
+        permissions = getattr(interaction, "app_permissions", None) if interaction.guild_id else None
+        task = _history_tasks[scope] = asyncio.create_task(_sync_channel(
+            scope, channel, bot.user.id, interaction.application_id, permissions, progress))
+    progress = _history_progress[scope]
+    deadline = time.monotonic() + HISTORY_FOREGROUND_SECONDS
+    # asyncio.wait не отменяет общую задачу по истечении времени одной команды.
+    while not task.done():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            await interaction.followup.send(
+                f"Продолжаю сверку в фоне. {progress.summary()} "
+                "Когда в /status появится «сверена», повтори команду.", ephemeral=True)
+            return False
+        await asyncio.wait({task}, timeout=min(remaining, HISTORY_PROGRESS_SECONDS))
+        if not task.done() and not from_next and time.monotonic() < deadline:
+            try:
+                await interaction.edit_original_message(
+                    content=f"Сверяю историю Discord. {progress.summary()} Поиск продолжится автоматически.")
+            except nextcord.HTTPException:
+                logger.debug("[anti-repeat] не удалось обновить прогресс %s", scope)
+    if progress.error:
+        await interaction.followup.send(
+            f"{progress.error} {progress.summary()} Повтори команду позже.", ephemeral=True)
+        return False
+    return scope in _recovered_booru_channels
+
+
 async def run_booru_search(interaction, raw_tags: tuple, source, cooldown: CooldownManager,
                            *, nsfw: bool = True, from_next: bool = False):
     """Общая логика /gelbooru, /konachan, /safebooru (nsfw=False — без NSFW и наготы)."""
@@ -205,18 +266,8 @@ async def run_booru_search(interaction, raw_tags: tuple, source, cooldown: Coold
     display_tag = " + ".join(tags)
     scope = channel_scope(interaction)
     try:
-        if scope not in _recovered_booru_channels and bot.user is not None:
-            channel = interaction.channel
-            if not callable(getattr(channel, "history", None)):
-                channel = await bot.fetch_channel(interaction.channel_id)
-            if not await delivery.recover_booru_history(
-                    memory, channel, scope, bot.user.id, interaction.application_id):
-                await send_next_panel(
-                    interaction, tags, source, cooldown, nsfw,
-                    status="Восстанавливаю историю показов. Нажми Next, чтобы продолжить. "
-                           "Если сообщение повторяется, проверь право бота читать историю канала.")
-                return True
-            _recovered_booru_channels.add(scope)
+        if not await ensure_history(interaction, scope, from_next):
+            return True
         started = time.monotonic()
         deadline = started + delivery.SEND_TIMEOUT
         # Один выбор на команду или Next. Если вся выборка оказалась дублями,
@@ -424,7 +475,14 @@ async def status_command(interaction: nextcord.Interaction):
                     inline=False)
     scope = channel_scope(interaction)
     history = memory.history_status(scope)
-    sync = "сверена" if scope in _recovered_booru_channels else "сверка ещё не завершена"
+    progress = _history_progress.get(scope)
+    sync = "сверена" if scope in _recovered_booru_channels else "ещё не запускалась"
+    if progress:
+        if scope in _history_tasks:
+            sync = "идёт сверка"
+        elif progress.error:
+            sync = progress.error
+        sync += f" · {progress.summary()}"
     embed.add_field(name="История повторов в этом канале",
                     value=(f"База: `{history['database_id'][:12]}`\n"
                            f"ID показанных: {history['sent_ids']} · резервов: {history['pending_ids']} · "
