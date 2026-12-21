@@ -43,12 +43,10 @@ VENTI_WARNING = (
 
 
 # ── Результаты поиска ─────────────────────────────────────────────────────────
-def scan_pending(fetched: int, total: int | None, *, priority: bool = False) -> str:
+def scan_pending(fetched: int, total: int | None) -> str:
     of_total = f" из примерно {total:,}" if total is not None else ""
-    reason = ("Приоритет ещё не подтверждён — менее подходящий арт не подставляю."
-              if priority else "Пока не найдено новых подходящих артов.")
-    return (f"⏳ {reason} Просмотрено {fetched:,}{of_total} постов. "
-            "Нажми Next — продолжу со следующей страницы. Повторы запрещены.")
+    return (f"⏳ Пока нет новых совпадений. Просмотрено {fetched:,}{of_total} постов. "
+            "Нажми Next, чтобы искать дальше.")
 
 
 def pagination_stopped(site: str, fetched: int) -> str:

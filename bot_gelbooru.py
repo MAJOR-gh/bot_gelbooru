@@ -31,7 +31,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(na
                     datefmt="%Y-%m-%d %H:%M:%S")
 logger = logging.getLogger("gelbooru_bot")
 
-VERSION = "3.6.1"
+VERSION = "3.6.2"
 POPULAR_SHARE = 0.30
 KANZAKI_HIDERI_IMAGE = os.path.join(config.BASE_DIR, "assets", "kanzaki_hideri.jpg")
 
@@ -279,7 +279,7 @@ async def run_booru_search(interaction, raw_tags: tuple, source, cooldown: Coold
             diagnostics.record_search(scope, source, res, (time.monotonic() - started) * 1000)
             if res.errors:
                 pending = "scan_pending" in res.errors
-                text = (texts.scan_pending(res.fetched, res.total, priority=res.priority_pending) if pending
+                text = (texts.scan_pending(res.fetched, res.total) if pending
                         else texts.source_error(source.name, res.errors))
                 kwargs = {"view": next_view(interaction, tuple(tags), source, cooldown, nsfw)} if pending else {}
                 message = await interaction.followup.send(text, ephemeral=True, **kwargs)
@@ -494,7 +494,7 @@ async def status_command(interaction: nextcord.Interaction):
     last = diagnostics.last_search(scope)
     if last:
         result = ("случайная выборка по ID" if last["sampled"] else
-                  "приоритет ещё проверяется" if last["pending"] else
+                  "пока нет новых совпадений" if "scan_pending" in last["errors"] else
                   "порядок подтверждён" if last["proven"] else "частичная выдача")
         value = (f'{last["site"]} · {last["elapsed_ms"]:.0f} мс\n'
                  f'Просмотрено: {last["fetched"]:,} · после фильтров: {last["allowed"]:,}\n{result}')

@@ -130,8 +130,6 @@ class Candidates(Sequence):
     def __init__(self, index: SearchIndex, seen):
         self.index = index  # держит индекс живым на время скачивания
         self.request = uuid.uuid4().hex
-        self.rank_filter = ''
-        self.rank_params = ()
         self.sql_history = isinstance(seen, HistoryView)
         if self.sql_history:
             alias = index.attach_history(seen.uri)
@@ -150,11 +148,6 @@ class Candidates(Sequence):
                 SELECT 1 FROM excluded e WHERE e.request=? AND e.uid IN (p.uid,p.site_id))'''
             self.exclusion_params = (self.request,)
 
-    def restrict_to_proven(self, tier: int, min_score: int):
-        """Только доказанно лучшие: сбой скачивания не откатывает к недоказанному тиру."""
-        self.rank_filter = 'AND p.strict=1 AND p.tier>=? AND p.score>=?'
-        self.rank_params = (tier, min_score)
-
     def unseen_on_page(self, keys: list[tuple[str, str]]) -> set[str]:
         """Применить те же исключения к одной странице без записи в индекс по score."""
         if not keys:
@@ -165,12 +158,8 @@ class Candidates(Sequence):
         params = [key for pair in keys for key in pair]
         return {row[0] for row in self.index.db.execute(sql, (*params, *self.exclusion_params))}
 
-    def _params(self, *before):
-        return (*before, *self.rank_params, *self.exclusion_params)
-
     def _query(self, select: str, where: str = '', ordered: bool = True) -> str:
-        sql = f'''SELECT {select} FROM posts p WHERE p.allowed=1 {where}
-            {self.rank_filter} AND {self.exclusion}'''
+        sql = f'SELECT {select} FROM posts p WHERE p.allowed=1 {where} AND {self.exclusion}'
         return sql + (f' ORDER BY {RANK_ORDER}' if ordered else '')
 
     def proven_count(self, tier: int, min_score: int, limit: int) -> int:
@@ -181,18 +170,18 @@ class Candidates(Sequence):
         """
         sql = self._query('1', 'AND p.strict=1 AND p.tier>=? AND p.score>=?', ordered=False)
         return len(self.index.db.execute(f'{sql} LIMIT ?',
-                                         (*self._params(tier, min_score), limit)).fetchall())
+                                         (tier, min_score, *self.exclusion_params, limit)).fetchall())
 
     def __bool__(self):
         return self.index.db.execute(self._query('1', ordered=False) + ' LIMIT 1',
-                                     self._params()).fetchone() is not None
+                                     self.exclusion_params).fetchone() is not None
 
     def __len__(self):
         return self.index.db.execute(self._query('COUNT(*)', ordered=False),
-                                     self._params()).fetchone()[0]
+                                     self.exclusion_params).fetchone()[0]
 
     def __iter__(self):
-        cursor = self.index.db.execute(self._query('p.payload'), self._params())
+        cursor = self.index.db.execute(self._query('p.payload'), self.exclusion_params)
         try:
             for (payload,) in cursor:
                 yield json.loads(payload)
@@ -203,12 +192,12 @@ class Candidates(Sequence):
         if isinstance(item, slice):
             start, stop, step = item.indices(len(self))
             rows = self.index.db.execute(self._query('p.payload') + ' LIMIT ? OFFSET ?',
-                                         (*self._params(), max(0, stop - start), start)).fetchall()
+                                         (*self.exclusion_params, max(0, stop - start), start)).fetchall()
             return [json.loads(r[0]) for r in rows][::step]
         if item < 0:
             item += len(self)
         row = None if item < 0 else self.index.db.execute(
-            self._query('p.payload') + ' LIMIT 1 OFFSET ?', (*self._params(), item)).fetchone()
+            self._query('p.payload') + ' LIMIT 1 OFFSET ?', (*self.exclusion_params, item)).fetchone()
         if row is None:
             raise IndexError(item)
         return json.loads(row[0])

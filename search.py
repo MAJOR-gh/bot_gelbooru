@@ -5,10 +5,9 @@
   • Сайт отдаёт выдачу по убыванию score. Читаем страницы по порядку и кладём
     посты в дисковый индекс (search_index.py) с готовыми ключами ранжирования.
   • Ранжирование: strict (есть нагота) → tier (фокус запрошенной части тела) → score.
-  • Ранняя остановка только с ДОКАЗАТЕЛЬСТВОМ: у непрочитанных постов score не выше
-    последнего прочитанного (frontier). Если есть NEED_FRESH непоказанных постов
-    strict=1, с максимальным tier и score ≥ frontier — лучше них в выдаче нет.
-    Иначе читаем дальше (до PAGES_PER_REQUEST за вызов, курсор сохраняется).
+  • При поиске с фокусом достаточно одного нового поста высшего приоритета.
+    Если такого пока нет, показываем лучший доступный из просмотренных.
+    Курсор сохраняется, даже когда исчерпан бюджет страниц или времени.
   • Потолок пагинации (Gelbooru: pid*limit ≤ 20000) обходится курсором:
     все посты с score = frontier листаются по `id:<…`, затем `score:<frontier`.
     Так доступна вся выдача тега, хоть 5 тысяч, хоть 500 тысяч постов.
@@ -34,7 +33,7 @@ logger = logging.getLogger("gelbooru_bot.search")
 
 SCAN_CONCURRENCY = 3      # страниц параллельно
 PAGES_PER_REQUEST = 6     # страниц за ОДИН вызов, НЕ глубина поиска
-NEED_FRESH = 5            # сколько «доказанно лучших» кандидатов достаточно
+NEED_FRESH = 5            # запас для запросов без фокуса
 SCAN_TIMEOUT = config.SEARCH_TIMEOUT
 REFRESH_AFTER = 600.0     # законченный обход перечитывается не чаще раза в 10 минут
 OPEN_INDEXES = 4          # одновременно открытых индексов в памяти
@@ -54,7 +53,6 @@ class SearchResult:
     allowed: int = 0
     stop_reason: str | None = None
     ranking_proven: bool = False
-    priority_pending: bool = False
     sampled: bool = False
 
 
@@ -164,17 +162,22 @@ def _records(posts, state: ScanState, source: Source, groups, nudity, require_nu
                cf.focus_tier(post, groups), post_score(post), state.seq * 1000 + offset)
 
 
+def _can_stop(fresh, groups, frontier):
+    if frontier is None:
+        return False
+    needed = 1 if groups else NEED_FRESH
+    return fresh.proven_count(cf.TOP_TIER if groups else 0, frontier, needed) >= needed
+
+
 async def _scan(source: Source, tags: list[str], state: ScanState, require_nudity: bool,
                 fresh, exhaustive: bool) -> None:
     groups = cf.focus_groups_for(tags)
     nudity = cf.requested_nudity_tags(groups)
-    best_tier = cf.TOP_TIER if groups else 0
     async with state.lock:
         read = 0
         while not state.complete:
             if not exhaustive:
-                if (state.frontier is not None
-                        and fresh.proven_count(best_tier, state.frontier, NEED_FRESH) >= NEED_FRESH):
+                if _can_stop(fresh, groups, state.frontier):
                     return
                 if read >= PAGES_PER_REQUEST:
                     return
@@ -293,18 +296,19 @@ async def _sample_gelbooru(source, tags, candidates, require_nudity):
             allowed += 1
             if require_nudity and not cf.has_nudity(post, nudity):
                 continue
-            if groups and cf.focus_tier(post, groups) != cf.TOP_TIER:
-                continue
             pool[post_uid(post)] = post
         keys = [(uid, f"{source.name}:{p.get('id')}") for uid, p in pool.items()]
         unseen = candidates.unseen_on_page(keys)
         fresh = [post for uid, post in pool.items() if uid in unseen]
         if fresh:
             random.shuffle(fresh)
+            if groups:
+                # Стабильная сортировка сохраняет случайный порядок внутри каждого уровня.
+                fresh.sort(key=lambda post: cf.focus_tier(post, groups), reverse=True)
             return SearchResult(fresh, fetched=scanned, total=total, allowed=allowed, sampled=True)
         if total and 0 < total <= page_size:
             break
-    # По случайной странице нельзя объявлять выдачу исчерпанной или снижать приоритет.
+    # По случайной странице нельзя объявлять выдачу исчерпанной.
     return None
 
 
@@ -336,19 +340,9 @@ async def search(source: Source, tags: list[str], recent, *,
     except SourceError as error:
         errors = [error.kind]
     groups = cf.focus_groups_for(tags)
-    best_tier = cf.TOP_TIER if groups else 0
-    proven = (state.complete and state.stop_reason == "api_end") or (
-        state.frontier is not None
-        and candidates.proven_count(best_tier, state.frontier, NEED_FRESH) >= NEED_FRESH)
-    priority_unproven = bool(groups and not proven and not exhaustive)
-    priority_pending = priority_unproven and not state.complete
-    if priority_unproven:
-        # Кончился бюджет страниц/времени — это не доказательство, что приоритет лучший.
-        candidates = []
-        if not errors:
-            errors = ["scan_pending" if priority_pending else "incomplete"]
-    elif groups and proven and not state.complete and not exhaustive:
-        candidates.restrict_to_proven(best_tier, state.frontier)
+    # Ранжирование уже задано в SQL. Отсутствие идеального совпадения не обнуляет выдачу.
+    proven = (state.complete and state.stop_reason == "api_end") or _can_stop(
+        candidates, groups, state.frontier)
     if exhaustive:
         if state.stop_reason in {"api_end_before_count", "repeated_page"}:
             errors = ["incomplete"]
@@ -362,4 +356,4 @@ async def search(source: Source, tags: list[str], recent, *,
         errors = ["scan_pending"]
     return SearchResult(candidates, errors, state.fetched, state.total,
                         state.complete and state.stop_reason == "api_end",
-                        state.allowed, state.stop_reason, proven, priority_pending)
+                        state.allowed, state.stop_reason, proven)

@@ -490,7 +490,19 @@ class FeatureTests(unittest.IsolatedAsyncioTestCase):
             result = await search.search(self.source, ["breasts", "-glasses"],
                                          bot.memory.search_history(scope), explore=True)
         self.assertTrue(result.sampled)
-        self.assertEqual([p["id"] for p in result.candidates], [5])
+        self.assertEqual([p["id"] for p in result.candidates], [5, 7])
+
+    async def test_sample_without_perfect_focus_keeps_matching_unseen_posts(self):
+        rows = [post(1, "nude breasts large_breasts ass_focus"),
+                post(2, "nude breasts"), post(3, "nude breasts glasses"),
+                post(4, "nude breasts large_breasts"), post(5, "nude sky")]
+        fetch = AsyncMock(return_value=(rows, len(rows)))
+        with patch("search.fetch_page", fetch):
+            result = await search.search(self.source, ["breasts", "-glasses"],
+                                         {"Gelbooru:4"}, explore=True)
+        fetch.assert_awaited_once()
+        self.assertTrue(result.sampled)
+        self.assertEqual([p["id"] for p in result.candidates], [1, 2])
 
     async def test_exhausted_sample_falls_back_without_repeating(self):
         async def fetch(source, tags, page, cursor=None):
@@ -607,24 +619,46 @@ class FeatureTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue({"Gelbooru:1", "Gelbooru:2"} <= bot.memory.recent(scope))
         interaction.followup.send.call_args.kwargs["view"].stop()
 
-    async def test_priority_after_six_pages_waits_then_next_finds_it(self):
+    async def test_priority_returns_best_available_then_next_finds_better(self):
         rows = [post(i, "1girl nude breasts large_breasts ass_focus" if i < 700
                      else "1girl nude breasts large_breasts") for i in range(1000)]
         async def fetch(source, tags, page, cursor=None):
             return rows[page*100:(page+1)*100], 1000
         with patch("search.fetch_page", fetch):
             result = await search.search(self.source, ["breasts"], set())
-            self.assertEqual(result.errors, ["scan_pending"])
-            self.assertTrue(result.priority_pending)
-            self.assertFalse(result.candidates)
+            self.assertEqual(result.errors, [])
+            self.assertFalse(result.ranking_proven)
+            self.assertEqual(result.candidates[0]["id"], 0)
             self.assertEqual(result.fetched, 600)
-            result = await search.search(self.source, ["breasts"], set())
+            result = await search.search(self.source, ["breasts"], {"m0"})
         self.assertTrue(result.ranking_proven)
         self.assertEqual(result.candidates[0]["id"], 700)
-        self.assertTrue(all(cf.focus_tier(p, {"breasts"}) == cf.TOP_TIER for p in result.candidates))
+        self.assertEqual(cf.focus_tier(result.candidates[0], {"breasts"}), cf.TOP_TIER)
+        self.assertEqual(result.candidates[-1]["id"], 699)
+
+    async def test_one_top_match_is_enough_on_huge_query(self):
+        rows = [post(i, "nude breasts") for i in range(99)]
+        rows.append(post(99, "nude breasts large_breasts", tier_score=1))
+        fetch = AsyncMock(return_value=(rows, 684002))
+        with patch("search.fetch_page", fetch):
+            result = await search.search(self.source, ["breasts"], set())
+        fetch.assert_awaited_once()
+        self.assertEqual(result.errors, [])
+        self.assertEqual(result.candidates[0]["id"], 99)
+        self.assertEqual(result.candidates[1]["id"], 0)
+
+    async def test_focus_keeps_new_matches_if_next_page_times_out(self):
+        async def fetch(source, tags, page, cursor=None):
+            if not page:
+                return [post(1, "nude breasts"), post(2, "nude breasts")], 684002
+            await asyncio.sleep(2)
+        with patch("search.fetch_page", fetch), patch("search.SCAN_TIMEOUT", .15):
+            result = await search.search(self.source, ["breasts"], {"m1"})
+        self.assertFalse(result.errors)
+        self.assertEqual([p["id"] for p in result.candidates], [2])
 
     async def test_pending_search_has_next_and_no_download(self):
-        rows = [post(i, "1girl nude breasts large_breasts ass_focus") for i in range(1000)]
+        rows = [post(i, "landscape") for i in range(1000)]
         async def fetch(source, tags, page, cursor=None):
             return rows[page*100:(page+1)*100], 1000
         interaction = Interaction()
@@ -632,7 +666,7 @@ class FeatureTests(unittest.IsolatedAsyncioTestCase):
             await bot.run_booru_search(interaction, ("breasts",), self.source, bot.CooldownManager(5, 30))
             download.assert_not_awaited()
         kwargs = interaction.followup.send.call_args.kwargs
-        self.assertIn("Приоритет", interaction.followup.send.call_args.args[0])
+        self.assertIn("Пока нет новых совпадений", interaction.followup.send.call_args.args[0])
         self.assertTrue(kwargs["ephemeral"])
         self.assertIsInstance(kwargs["view"], NextView)
         self.assertIsNotNone(kwargs["view"].message)
@@ -645,7 +679,7 @@ class FeatureTests(unittest.IsolatedAsyncioTestCase):
         with patch("search.fetch_page", fetch):
             result = await search.search(self.source, ["breasts"], set())
         self.assertTrue(result.complete)
-        self.assertFalse(result.priority_pending)
+        self.assertFalse(result.errors)
         self.assertTrue(result.candidates)
 
     async def test_incomplete_focus_pagination_does_not_offer_endless_next(self):
@@ -654,9 +688,9 @@ class FeatureTests(unittest.IsolatedAsyncioTestCase):
             return rows if page == 0 else [], 10000
         with patch("search.fetch_page", fetch):
             result = await search.search(self.source, ["breasts"], set())
-        self.assertFalse(result.priority_pending)
-        self.assertEqual(result.errors, ["incomplete"])
-        self.assertFalse(result.candidates)
+        self.assertEqual(result.stop_reason, "api_end_before_count")
+        self.assertFalse(result.errors)
+        self.assertEqual(result.candidates[0]["id"], 0)
 
     async def test_fuzzy_local_spelling(self):
         hints = await tag_help.suggestions(self.source, "smille", nsfw=True)
@@ -745,7 +779,7 @@ class FeatureTests(unittest.IsolatedAsyncioTestCase):
         with patch("sources.fetch_text", fetch):
             self.assertEqual((await diagnostics.probe(sources.Safebooru())).state, "ok")
 
-    async def test_pending_next_reaches_late_focus_end_to_end(self):
+    async def test_first_and_next_both_send_art_even_with_late_focus(self):
         rows = [post(i, "1girl nude breasts large_breasts ass_focus" if i < 700
                      else "1girl nude breasts large_breasts") for i in range(1000)]
         async def fetch(source, tags, page, cursor=None):
@@ -758,8 +792,9 @@ class FeatureTests(unittest.IsolatedAsyncioTestCase):
             await bot.run_booru_search(first, ("breasts",), self.source, bot.CooldownManager(5, 30))
             view = first.followup.send.call_args.kwargs["view"]
             await view.next_button.callback(second)
+        self.assertEqual(first.followup.send.call_args_list[0].kwargs["content"], "art-0")
         self.assertEqual(second.followup.send.call_args_list[0].kwargs["content"], "art-700")
-        self.assertNotIn("m0", bot.memory.recent("discord:1:100"))
+        self.assertIn("m0", bot.memory.recent("discord:1:100"))
         self.assertIn("m700", bot.memory.recent("discord:1:100"))
         second.followup.send.call_args.kwargs["view"].stop()
 
@@ -861,10 +896,10 @@ class HistorySQLTests(unittest.TestCase):
         self.assertEqual(memory.search_history("channel"), {"m0"})
         memory.close()
 
-    def test_proven_candidate_subset_excludes_fallback(self):
+    def test_proven_count_does_not_hide_fallback(self):
         candidates = self.index.candidates(set())
-        candidates.restrict_to_proven(0, 98)
-        self.assertEqual([p["id"] for p in candidates], [0, 1, 2])
+        self.assertEqual(candidates.proven_count(0, 98, 5), 3)
+        self.assertEqual([p["id"] for p in candidates[:4]], [0, 1, 2, 3])
 
 
 if __name__ == "__main__":
