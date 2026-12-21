@@ -155,6 +155,16 @@ class Candidates(Sequence):
         self.rank_filter = 'AND p.strict=1 AND p.tier>=? AND p.score>=?'
         self.rank_params = (tier, min_score)
 
+    def unseen_on_page(self, keys: list[tuple[str, str]]) -> set[str]:
+        """Применить те же исключения к одной странице без записи в индекс по score."""
+        if not keys:
+            return set()
+        values = ','.join('(?,?)' for _ in keys)
+        sql = f'''WITH page(uid,site_id) AS (VALUES {values})
+                  SELECT p.uid FROM page p WHERE {self.exclusion}'''
+        params = [key for pair in keys for key in pair]
+        return {row[0] for row in self.index.db.execute(sql, (*params, *self.exclusion_params))}
+
     def _params(self, *before):
         return (*before, *self.rank_params, *self.exclusion_params)
 

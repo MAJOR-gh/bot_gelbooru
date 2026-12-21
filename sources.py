@@ -159,13 +159,18 @@ class Cursor:
     below=S          → `score:<S`, сортировка по score, страницы pid с нуля;
     bucket=S         → все посты ровно с score S, листание по `id:<before_id`.
     Так обходится ВСЯ выдача в порядке убывания score, без потолка pid.
+    by_id=True       → отдельная случайная выборка по ID без сортировки по score.
     """
     below: int | None = None
     bucket: int | None = None
     before_id: int | None = None
+    by_id: bool = False
 
     def as_dict(self) -> dict:
-        return {"below": self.below, "bucket": self.bucket, "before_id": self.before_id}
+        data = {"below": self.below, "bucket": self.bucket, "before_id": self.before_id}
+        if self.by_id:  # не меняем подписи страниц старого рейтингового индекса
+            data["by_id"] = True
+        return data
 
 
 # ── Источники ─────────────────────────────────────────────────────────────────
@@ -200,8 +205,9 @@ class DapiSource(Source):
 
     def query_tags(self, tags: list[str], cursor: Cursor | None) -> list[str]:
         q = list(tags)
-        if cursor and cursor.bucket is not None:
-            q.append(f"score:{cursor.bucket}")
+        if cursor and (cursor.by_id or cursor.bucket is not None):
+            if cursor.bucket is not None:
+                q.append(f"score:{cursor.bucket}")
             if cursor.before_id is not None:
                 q.append(f"id:<{cursor.before_id}")
             q.append(self.sort_id)

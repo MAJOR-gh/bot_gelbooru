@@ -426,6 +426,22 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
         await bot.delivery.send_first_fitting(bot.memory, interaction, self.scope, candidates, payload)
         self.assertEqual(interaction.followup.sent[0]['content'], 'image-8')
 
+    async def test_duplicates_do_not_exhaust_download_failure_budget(self):
+        interaction = Interaction()
+        hashes = bot.delivery.content_uids(b'already-shown')
+        for uid in hashes:
+            bot.memory.remember(self.scope, uid)
+
+        async def duplicate_then_fresh(p):
+            return {'content': f"image-{p['id']}",
+                    '_uids': hashes if p['id'] < 12 else bot.delivery.content_uids(b'fresh')}, ''
+
+        sent, _ = await bot.delivery.send_first_fitting(
+            bot.memory, interaction, self.scope, [post(i) for i in range(13)], duplicate_then_fresh)
+        self.assertIsNotNone(sent)
+        self.assertEqual(sent['id'], 12)
+        self.assertEqual(len(interaction.followup.sent), 1)
+
     async def test_blocked_payload_file_is_closed(self):
         interaction = Interaction()
         fingerprint = bot.delivery.content_uids(b'same')
@@ -683,7 +699,8 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
             return [post(i) for i in range(100)], 444972
         async def make(source, p, display, max_size):
             return {'content': 'new-art-' + str(p['id'])}, ''
-        with patch('search.fetch_page', fetch), patch('delivery.build_booru_payload', make):
+        with (patch('bot_gelbooru.random.random', return_value=0.1),
+              patch('search.fetch_page', fetch), patch('delivery.build_booru_payload', make)):
             await bot.run_booru_search(interaction, ('1girl',), self.source, bot.CooldownManager(5, 30))
         interaction.response.send_message.assert_awaited_once()
         self.assertTrue(interaction.response.send_message.call_args.kwargs["ephemeral"])

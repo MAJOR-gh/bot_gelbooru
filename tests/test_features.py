@@ -12,7 +12,9 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+import nextcord
 import bot_gelbooru as bot
+import delivery
 import content_filter as cf
 import diagnostics
 import search
@@ -188,6 +190,245 @@ class FeatureTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(view.consumed)
         view.stop()
 
+    async def test_search_continues_to_next_page_after_downloaded_duplicates(self):
+        interaction = Interaction()
+        old_hashes = delivery.content_uids(b"old")
+        bot.memory.remember_many("discord:1:100", old_hashes)
+        rows = [post(i, "landscape") for i in range(200)]
+
+        async def fetch(source, tags, page, cursor=None):
+            return rows[page * 100:(page + 1) * 100], 200
+
+        async def payload(source, item, display, max_size):
+            hashes = old_hashes if item["id"] < 100 else delivery.content_uids(b"fresh")
+            return {"content": f"image-{item['id']}", "_uids": hashes}, ""
+
+        with (patch("bot_gelbooru.random.random", return_value=0.1),
+              patch("search.fetch_page", fetch), patch("delivery.build_booru_payload", payload)):
+            await bot.run_booru_search(interaction, ("landscape",), self.source,
+                                      bot.CooldownManager(5, 30), nsfw=False)
+        self.assertEqual(interaction.followup.send.call_args_list[0].kwargs["content"], "image-100")
+        self.assertEqual(interaction.followup.send.await_count, 2)
+        interaction.followup.send.call_args.kwargs["view"].stop()
+
+    async def test_history_backfill_resumes_after_failure_and_reaches_newer_posts(self):
+        scope = "discord:1:100"
+
+        def message(i):
+            return SimpleNamespace(id=i, author=SimpleNamespace(id=80), webhook_id=80,
+                                   embeds=[], attachments=[SimpleNamespace(filename=f"gelbooru_{i}.png")])
+
+        async def interrupted(*, limit, after, oldest_first):
+            self.assertIsNone(limit)
+            self.assertTrue(oldest_first)
+            self.assertEqual(after.id, 0)
+            for i in range(1, 251):
+                yield message(i)
+            raise TimeoutError()
+
+        channel = SimpleNamespace(history=interrupted)
+        self.assertFalse(await delivery.recover_booru_history(bot.memory, channel, scope, 80, 80))
+        self.assertEqual(bot.memory.history_checkpoint(scope), 250)
+        bot.memory.close()
+
+        async def remaining(*, limit, after, oldest_first):
+            self.assertIsNone(limit)
+            self.assertTrue(oldest_first)
+            self.assertEqual(after.id, 250)
+            for i in range(251, 451):
+                yield message(i)
+
+        channel.history = remaining
+        self.assertTrue(await delivery.recover_booru_history(bot.memory, channel, scope, 80, 80))
+        self.assertEqual(bot.memory.history_checkpoint(scope), 450)
+        self.assertEqual(len(bot.memory.recent(scope)), 450)
+        self.assertIsNone(bot.memory.reserve(scope, {"Gelbooru:1"}))
+
+    async def test_real_nextcord_pagination_across_restarts(self):
+        # Реальный итератор nextcord, подменён только ответ HTTP и разбор сообщения.
+        scope = "discord:1:100"
+        requests = []
+        latest = 450
+
+        async def logs_from(channel_id, limit, before, after, around):
+            requests.append(after)
+            if len(requests) > 12:
+                self.fail("История зациклилась")
+            end = latest if after is None else min(latest, after + limit)
+            return [{"id": str(i)} for i in range(end, max(0, end - limit, after or 0), -1)]
+
+        def create_message(channel, data):
+            i = int(data["id"])
+            return SimpleNamespace(id=i, author=SimpleNamespace(id=80), webhook_id=None,
+                                   embeds=[], attachments=[SimpleNamespace(filename=f"gelbooru_{i}.jpg")])
+
+        class Channel(nextcord.abc.Messageable):
+            id = 100
+
+            async def _get_channel(self):
+                return self
+
+        channel = Channel()
+        channel._state = SimpleNamespace(http=SimpleNamespace(logs_from=logs_from),
+                                         create_message=create_message)
+        self.assertTrue(await delivery.recover_booru_history(bot.memory, channel, scope, 80, 80))
+        self.assertEqual(requests, [0, 100, 200, 300, 400])
+        self.assertEqual(len(bot.memory.recent(scope)), 450)
+        bot.memory.close()
+        latest = 805
+        requests.clear()
+        self.assertTrue(await delivery.recover_booru_history(bot.memory, channel, scope, 80, 80))
+        self.assertEqual(requests, [450, 550, 650, 750])
+        self.assertEqual(bot.memory.recent(scope), {f"Gelbooru:{i}" for i in range(1, 806)})
+        self.assertEqual(bot.memory.history_checkpoint("discord:1:101"), 0)
+
+    async def test_repeated_discord_page_cannot_finish_or_rewind_recovery(self):
+        scope = "discord:1:100"
+
+        async def repeated(**kwargs):
+            for _ in range(2):
+                for i in range(1, 101):
+                    yield SimpleNamespace(id=i, author=SimpleNamespace(id=99), webhook_id=None)
+
+        channel = SimpleNamespace(history=repeated)
+        self.assertFalse(await delivery.recover_booru_history(bot.memory, channel, scope, 80, 80))
+        self.assertEqual(bot.memory.history_checkpoint(scope), 100)
+        self.assertEqual(bot.memory.recent(scope), set())
+        bot.memory.remember_many(scope, {"Gelbooru:7"}, discord_after=50)
+        self.assertEqual(bot.memory.history_checkpoint(scope), 100)
+        self.assertIsNone(bot.memory.reserve(scope, {"Gelbooru:7"}))
+
+    async def test_no_history_permission_prevents_search(self):
+        interaction = Interaction()
+        interaction.application_id = 80
+        interaction.channel.guild = SimpleNamespace(me=object())
+        interaction.channel.permissions_for = lambda _: SimpleNamespace(read_message_history=False)
+        interaction.channel.history = AsyncMock()
+        with (patch.object(bot.bot._connection, "user", SimpleNamespace(id=80)),
+              patch.object(bot, "_recovered_booru_channels", set()),
+              patch("search.search", AsyncMock()) as find):
+            await bot.run_booru_search(interaction, ("landscape",), self.source,
+                                       bot.CooldownManager(5, 30), nsfw=False)
+        find.assert_not_awaited()
+        interaction.channel.history.assert_not_called()
+        self.assertTrue(interaction.followup.send.call_args.kwargs["ephemeral"])
+        interaction.followup.send.call_args.kwargs["view"].stop()
+
+    async def test_gelbooru_rolls_again_on_next_and_keeps_score_cursor(self):
+        requests = []
+
+        async def fetch(source, tags, page, cursor=None):
+            requests.append((page, bool(cursor and cursor.by_id)))
+            return [post(i) for i in range(page * 100, page * 100 + 100)], 10000
+
+        async def payload(source, p, display, max_size):
+            return {"content": str(p["id"])}, ""
+
+        first, second, third = Interaction(), Interaction(), Interaction()
+        with (patch("bot_gelbooru.random.random", side_effect=[.2999, .30, .1]) as roll,
+              patch("search.random.randrange", return_value=9543),
+              patch("search.fetch_page", fetch), patch("delivery.build_booru_payload", payload)):
+            await bot.run_booru_search(first, ("1girl",), self.source, bot.CooldownManager(5, 30))
+            await first.followup.send.call_args.kwargs["view"].next_button.callback(second)
+            self.assertTrue(diagnostics.last_search("discord:1:100")["sampled"])
+            await second.followup.send.call_args.kwargs["view"].next_button.callback(third)
+        third.followup.send.call_args.kwargs["view"].stop()
+        self.assertEqual(roll.call_count, 3)
+        self.assertEqual(requests, [(0, False), (0, True), (95, True)])
+        self.assertEqual(first.followup.send.call_args_list[0].kwargs["content"], "0")
+        self.assertIn(int(second.followup.send.call_args_list[0].kwargs["content"]), range(9500, 9600))
+        self.assertEqual(third.followup.send.call_args_list[0].kwargs["content"], "1")
+
+    async def test_sample_beyond_20000_uses_id_not_score(self):
+        async def fetch(source, tags, page, cursor=None):
+            self.assertEqual(page, 0)
+            query = source.query_tags(tags, cursor)
+            self.assertIn("sort:id:desc", query)
+            self.assertFalse(any("score" in t for t in query))
+            if cursor.before_id is None:
+                return [post(i) for i in range(50000, 49900, -1)], 50000
+            self.assertIn("id:<501", query)
+            return [post(500, tier_score=-50)], 500
+
+        with patch("search.random.randint", return_value=500), patch("search.fetch_page", fetch):
+            result = await search.search(self.source, ["1girl"], set(), explore=True)
+        self.assertTrue(result.sampled)
+        self.assertEqual(result.candidates[0]["id"], 500)
+
+    async def test_sample_filters_by_tags_priority_and_history_after_reopen(self):
+        scope = "discord:1:100"
+        bot.memory.remember_many(scope, {"Gelbooru:1", "m2"})
+        bot.memory.failed(scope, {"Gelbooru:3"})
+        bot.memory.reserve(scope, {"m4"})
+        bot.memory.close()
+        good = "1girl nude breasts large_breasts"
+        rows = [post(i, good) for i in range(1, 6)]
+        rows.extend([post(6, good + " glasses"), post(7, good + " ass_focus"),
+                     post(8, "landscape"), post(9, good + " fully_clothed"),
+                     dict(post(10, good), rating="safe")])
+        with patch("search.fetch_page", AsyncMock(return_value=(rows, len(rows)))):
+            result = await search.search(self.source, ["breasts", "-glasses"],
+                                         bot.memory.search_history(scope), explore=True)
+        self.assertTrue(result.sampled)
+        self.assertEqual([p["id"] for p in result.candidates], [5])
+
+    async def test_exhausted_sample_falls_back_without_repeating(self):
+        async def fetch(source, tags, page, cursor=None):
+            if cursor and cursor.by_id:
+                return [post(1)], 1
+            return ([post(1), post(2)] if page == 0 else []), 2
+        with patch("search.fetch_page", fetch):
+            result = await search.search(self.source, ["1girl"], {"m1"}, explore=True)
+        self.assertFalse(result.sampled)
+        self.assertEqual([p["id"] for p in result.candidates], [2])
+
+    async def test_sample_retries_another_page_if_first_is_filtered(self):
+        async def fetch(source, tags, page, cursor=None):
+            self.assertTrue(cursor.by_id)
+            if not page:
+                return [post(i, "sky") for i in range(100)], 101
+            return [post(101)], 101
+        with (patch("search.fetch_page", fetch),
+              patch("search.random.randrange", side_effect=[0, 0, 1])):
+            result = await search.search(self.source, ["1girl"], set(), explore=True)
+        self.assertTrue(result.sampled)
+        self.assertEqual(result.candidates[0]["id"], 101)
+
+    async def test_duplicate_sample_retries_ranked_without_another_roll(self):
+        interaction = Interaction()
+        hashes = delivery.content_uids(b"old")
+        bot.memory.remember_many("discord:1:100", hashes)
+
+        async def fetch(source, tags, page, cursor=None):
+            if cursor and cursor.by_id:
+                return [post(20)], 1
+            return ([post(10)] if page == 0 else []), 1
+
+        async def payload(source, p, display, max_size):
+            ids = hashes if p["id"] == 20 else delivery.content_uids(b"new")
+            return {"content": str(p["id"]), "_uids": ids}, ""
+
+        with (patch("search.fetch_page", fetch), patch("delivery.build_booru_payload", payload),
+              patch("bot_gelbooru.random.random", return_value=.8) as roll):
+            await bot.run_booru_search(interaction, ("1girl",), self.source, bot.CooldownManager(5, 30))
+        roll.assert_called_once()
+        self.assertEqual(interaction.followup.send.call_args_list[0].kwargs["content"], "10")
+        interaction.followup.send.call_args.kwargs["view"].stop()
+
+    async def test_sample_respects_api_limits_and_other_sources(self):
+        for kind in ("auth", "rate"):
+            fetch = AsyncMock(side_effect=sources.SourceError(kind, "test"))
+            with patch("search.fetch_page", fetch):
+                result = await search.search(self.source, ["1girl"], set(), explore=True)
+            self.assertEqual(result.errors, [kind])
+            self.assertFalse(result.candidates)
+            fetch.assert_awaited_once()
+        for source in (sources.Konachan(), sources.Safebooru()):
+            with (patch("search._sample_gelbooru", AsyncMock()) as sample,
+                  patch("search.fetch_page", AsyncMock(return_value=([], 0)))):
+                await search.search(source, ["landscape"], set(), explore=True)
+            sample.assert_not_awaited()
+
     async def test_next_sends_different_art_and_keeps_query(self):
         rows = [post(i) for i in range(100)]
         async def fetch(source, tags, page, cursor=None):
@@ -197,7 +438,8 @@ class FeatureTests(unittest.IsolatedAsyncioTestCase):
         async def payload(source, p, display, max_size):
             return {"content": f"art-{p['id']}"}, ""
         first, second = Interaction(), Interaction()
-        with patch("search.fetch_page", fetch), patch("delivery.build_booru_payload", payload):
+        with (patch("bot_gelbooru.random.random", return_value=0.1),
+              patch("search.fetch_page", fetch), patch("delivery.build_booru_payload", payload)):
             await bot.run_booru_search(first, ("1girl", "-glasses"), self.source,
                                       bot.CooldownManager(5, 30))
             public = first.followup.send.call_args_list[0].kwargs
@@ -221,13 +463,13 @@ class FeatureTests(unittest.IsolatedAsyncioTestCase):
         scope = "discord:1:100"
         self.assertEqual(bot.memory.recent(scope), set())
 
-        async def history(*, limit):
-            self.assertEqual(limit, 300)
-            yield SimpleNamespace(author=SimpleNamespace(id=80), webhook_id=80, attachments=[],
+        async def history(*, limit, after, oldest_first):
+            self.assertIsNone(limit)
+            yield SimpleNamespace(id=1, author=SimpleNamespace(id=80), webhook_id=80, attachments=[],
                                   embeds=[SimpleNamespace(footer=SimpleNamespace(text="Gelbooru • ID 1"))])
-            yield SimpleNamespace(author=SimpleNamespace(id=81), webhook_id=80, embeds=[],
+            yield SimpleNamespace(id=2, author=SimpleNamespace(id=81), webhook_id=80, embeds=[],
                                   attachments=[SimpleNamespace(filename="gelbooru_2.mp4")])
-            yield SimpleNamespace(author=SimpleNamespace(id=99), webhook_id=None, embeds=[],
+            yield SimpleNamespace(id=3, author=SimpleNamespace(id=99), webhook_id=None, embeds=[],
                                   attachments=[SimpleNamespace(filename="gelbooru_3.png")])
 
         async def fetch(source, tags, page, cursor=None):
@@ -391,7 +633,8 @@ class FeatureTests(unittest.IsolatedAsyncioTestCase):
         async def payload(source, p, display, max_size):
             return {"content": f"art-{p['id']}"}, ""
         first, second = Interaction(), Interaction()
-        with patch("search.fetch_page", fetch), patch("delivery.build_booru_payload", payload):
+        with (patch("bot_gelbooru.random.random", return_value=0.1),
+              patch("search.fetch_page", fetch), patch("delivery.build_booru_payload", payload)):
             await bot.run_booru_search(first, ("breasts",), self.source, bot.CooldownManager(5, 30))
             view = first.followup.send.call_args.kwargs["view"]
             await view.next_button.callback(second)

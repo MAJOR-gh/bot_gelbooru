@@ -1,6 +1,7 @@
-"""Обход ВСЕЙ выдачи сайта по запросу и выбор лучших непоказанных артов.
+"""Выбор новых артов по рейтингу или со случайной страницы Gelbooru.
 
-Как это работает:
+Случайная выборка по ID не двигает курсор рейтингового обхода.
+Как работает обход по рейтингу:
   • Сайт отдаёт выдачу по убыванию score. Читаем страницы по порядку и кладём
     посты в дисковый индекс (search_index.py) с готовыми ключами ранжирования.
   • Ранжирование: strict (есть нагота) → tier (фокус запрошенной части тела) → score.
@@ -17,6 +18,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import random
 import time
 from collections import OrderedDict
 from collections.abc import Sequence
@@ -26,7 +28,7 @@ import config
 import content_filter as cf
 from search_index import SearchIndex, prune_stale
 from selection import post_score, post_uid
-from sources import Cursor, Source, SourceError, fetch_page, clear_page_cache
+from sources import Cursor, Gelbooru, Source, SourceError, fetch_page, clear_page_cache, to_int
 
 logger = logging.getLogger("gelbooru_bot.search")
 
@@ -53,6 +55,7 @@ class SearchResult:
     stop_reason: str | None = None
     ranking_proven: bool = False
     priority_pending: bool = False
+    sampled: bool = False
 
 
 _PERSISTED = ("next_page", "page_size", "total", "fetched", "complete", "stop_reason",
@@ -247,8 +250,67 @@ def _ingest(source, state: ScanState, page: int, posts: list[dict], count: int |
     return False
 
 
+async def _sample_gelbooru(source, tags, candidates, require_nudity):
+    """Случайная страница в порядке ID. Ни score, ни курсор основного обхода не участвуют."""
+    by_id = Cursor(by_id=True)
+    first, total = await fetch_page(source, tags, 0, by_id)
+    if not first:
+        return None
+    groups = cf.focus_groups_for(tags)
+    nudity = cf.requested_nudity_tags(groups)
+    page_size = min(source.page_size, len(first))
+    max_pages = max(1, source.max_offset // source.page_size)
+    cap = max_pages * page_size
+    previous_page = None
+    scanned = allowed = 0
+    # При плохой разметке или уже показанной странице даём выборке второй шанс.
+    for attempt in range(2):
+        if attempt == 0 and (not total or total < 0 or total > cap):
+            # Весь диапазон ID доступен даже за потолком pid. Плотность ID у тегов разная.
+            newest = max(to_int(p.get("id")) or 0 for p in first)
+            if newest > 0:
+                pivot = random.randint(1, newest) + 1
+                rows, _ = await fetch_page(source, tags, 0, Cursor(by_id=True, before_id=pivot))
+            else:
+                rows = first
+        else:
+            # Случайная позиция, чтобы короткая последняя страница не получала лишний вес.
+            limit = min(total, cap) if total and total > 0 else len(first)
+            page = random.randrange(limit) // page_size
+            if page == previous_page:
+                # Второй запрос не тратим на ту же страницу из кэша.
+                page_count = (limit + page_size - 1) // page_size
+                if page_count == 1:
+                    break
+                page = (page + random.randrange(1, page_count)) % page_count
+            previous_page = page
+            rows = first if not page else (await fetch_page(source, tags, page, by_id))[0]
+        scanned += len(rows)
+        pool = {}
+        for post in rows:
+            if not cf.post_is_allowed(post, source.ratings) or not cf.matches_query(post, tags):
+                continue
+            allowed += 1
+            if require_nudity and not cf.has_nudity(post, nudity):
+                continue
+            if groups and cf.focus_tier(post, groups) != cf.TOP_TIER:
+                continue
+            pool[post_uid(post)] = post
+        keys = [(uid, f"{source.name}:{p.get('id')}") for uid, p in pool.items()]
+        unseen = candidates.unseen_on_page(keys)
+        fresh = [post for uid, post in pool.items() if uid in unseen]
+        if fresh:
+            random.shuffle(fresh)
+            return SearchResult(fresh, fetched=scanned, total=total, allowed=allowed, sampled=True)
+        if total and 0 < total <= page_size:
+            break
+    # По случайной странице нельзя объявлять выдачу исчерпанной или снижать приоритет.
+    return None
+
+
 async def search(source: Source, tags: list[str], recent, *,
-                 require_nudity: bool = True, exhaustive: bool = False) -> SearchResult:
+                 require_nudity: bool = True, exhaustive: bool = False,
+                 explore: bool = False) -> SearchResult:
     """Лучшие НОВЫЕ посты по запросу; обход продолжается с сохранённого курсора.
 
     exhaustive=True — прочитать всю выдачу (тесты/диагностика, не для Discord).
@@ -258,6 +320,16 @@ async def search(source: Source, tags: list[str], recent, *,
     errors: list[str] = []
     try:
         async with asyncio.timeout(SCAN_TIMEOUT):
+            if explore and isinstance(source, Gelbooru) and not exhaustive:
+                try:
+                    sample = await _sample_gelbooru(source, tags, candidates, require_nudity)
+                except SourceError as error:
+                    if error.kind in {"auth", "rate"}:
+                        raise
+                    logger.info("[%s] случайная страница недоступна (%s)", source.name, error.kind)
+                else:
+                    if sample is not None:
+                        return sample
             await _scan(source, tags, state, require_nudity, candidates, exhaustive)
     except TimeoutError:
         errors = ["scan_pending"]

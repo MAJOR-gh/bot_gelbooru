@@ -259,13 +259,24 @@ class ShownMemory:
     def remember(self, scope: str, uid: str) -> None:
         self.remember_many(scope, [uid])
 
-    def remember_many(self, scope: str, uids: Iterable[str]) -> int:
+    def remember_many(self, scope: str, uids: Iterable[str], *, discord_after: int | None = None) -> int:
         now = time.time()
         db = self._connection()
         with db:
             result = db.executemany("INSERT OR IGNORE INTO shown VALUES (?,?,'sent',NULL,?)",
                                     ((scope, uid, now) for uid in uids))
+            if discord_after is not None:
+                # Курсор не должен опередить запись ID или откатиться при параллельной сверке.
+                db.execute("""INSERT INTO metadata(key,value) VALUES (?,?)
+                              ON CONFLICT(key) DO UPDATE SET value=excluded.value
+                              WHERE CAST(metadata.value AS INTEGER) < CAST(excluded.value AS INTEGER)""",
+                           ("discord_after:" + scope, str(discord_after)))
         return result.rowcount
+
+    def history_checkpoint(self, scope: str) -> int:
+        row = self._connection().execute(
+            "SELECT value FROM metadata WHERE key=?", ("discord_after:" + scope,)).fetchone()
+        return int(row[0]) if row else 0
 
     def close(self) -> None:
         if self._db is not None:

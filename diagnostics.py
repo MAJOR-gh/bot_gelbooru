@@ -56,7 +56,7 @@ def record_search(scope, source, result, elapsed_ms):
     _searches[scope] = {
         "site": source.name, "elapsed_ms": elapsed_ms, "fetched": result.fetched,
         "allowed": result.allowed, "complete": result.complete,
-        "proven": result.ranking_proven, "pending": result.priority_pending,
+        "proven": result.ranking_proven, "pending": result.priority_pending, "sampled": result.sampled,
         "errors": tuple(result.errors), "at": time.monotonic(),
     }
     _searches.move_to_end(scope)

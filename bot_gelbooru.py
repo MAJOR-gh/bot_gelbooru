@@ -31,7 +31,8 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(na
                     datefmt="%Y-%m-%d %H:%M:%S")
 logger = logging.getLogger("gelbooru_bot")
 
-VERSION = "3.5.5"
+VERSION = "3.6.0"
+POPULAR_SHARE = 0.30
 KANZAKI_HIDERI_IMAGE = os.path.join(config.BASE_DIR, "assets", "kanzaki_hideri.jpg")
 
 memory = ShownMemory(os.path.join(config.data_dir(), "shown.sqlite3"),
@@ -206,40 +207,58 @@ async def run_booru_search(interaction, raw_tags: tuple, source, cooldown: Coold
     try:
         if scope not in _recovered_booru_channels and bot.user is not None:
             channel = interaction.channel
-            if callable(getattr(channel, "history", None)):
-                if await delivery.recover_booru_history(
-                        memory, channel, scope, bot.user.id, interaction.application_id):
-                    _recovered_booru_channels.add(scope)
+            if not callable(getattr(channel, "history", None)):
+                channel = await bot.fetch_channel(interaction.channel_id)
+            if not await delivery.recover_booru_history(
+                    memory, channel, scope, bot.user.id, interaction.application_id):
+                await send_next_panel(
+                    interaction, tags, source, cooldown, nsfw,
+                    status="Восстанавливаю историю показов. Нажми Next, чтобы продолжить. "
+                           "Если сообщение повторяется, проверь право бота читать историю канала.")
+                return True
+            _recovered_booru_channels.add(scope)
         started = time.monotonic()
-        res = await search.search(source, tags, memory.search_history(scope), require_nudity=nsfw)
-        diagnostics.record_search(scope, source, res, (time.monotonic() - started) * 1000)
-        if res.errors:
-            pending = "scan_pending" in res.errors
-            text = (texts.scan_pending(res.fetched, res.total, priority=res.priority_pending) if pending
-                    else texts.source_error(source.name, res.errors))
-            kwargs = {"view": next_view(interaction, tuple(tags), source, cooldown, nsfw)} if pending else {}
-            message = await interaction.followup.send(text, ephemeral=True, **kwargs)
-            if pending:
-                kwargs["view"].message = message
-            return pending
-        if not res.candidates:
-            message = empty_result_text(res, display_tag, source.name)
-            # Подсказка только показывается — сам запрос не меняется и не расширяется.
-            if not res.fetched and res.complete and len(tags) == 1 and not tags[0].startswith("-"):
-                hints = await tag_help.suggestions(source, tags[0], nsfw=channel_allows_nsfw(interaction),
-                                                  limit=5)
-                hints = [h for h in hints if h != tags[0]]
-                if hints:
-                    message += "\n💡 Возможно, ты имел в виду: " + ", ".join(f"`{h}`" for h in hints)
-            await interaction.followup.send(message, ephemeral=True)
-            return True
-        max_size = delivery.max_upload_size(interaction)
-        async def make_payload(post):
-            payload, reason = await delivery.build_booru_payload(source, post, display_tag, max_size)
-            return payload, reason
-        sent, reasons = await delivery.send_first_fitting(
-            memory, interaction, scope,
-            (p for p in res.candidates if cf.matches_query(p, tags)), make_payload)
+        deadline = started + delivery.SEND_TIMEOUT
+        # Один выбор на команду или Next. Если вся выборка оказалась дублями,
+        # продолжаем гарантированный обход с сохранённого курсора.
+        explore = isinstance(source, sources.Gelbooru) and random.random() >= POPULAR_SHARE
+        for attempt in range(3):
+            res = await search.search(source, tags, memory.search_history(scope), require_nudity=nsfw,
+                                      explore=explore and attempt == 0)
+            diagnostics.record_search(scope, source, res, (time.monotonic() - started) * 1000)
+            if res.errors:
+                pending = "scan_pending" in res.errors
+                text = (texts.scan_pending(res.fetched, res.total, priority=res.priority_pending) if pending
+                        else texts.source_error(source.name, res.errors))
+                kwargs = {"view": next_view(interaction, tuple(tags), source, cooldown, nsfw)} if pending else {}
+                message = await interaction.followup.send(text, ephemeral=True, **kwargs)
+                if pending:
+                    kwargs["view"].message = message
+                return pending
+            if not res.candidates:
+                message = empty_result_text(res, display_tag, source.name)
+                # Подсказка только показывается — сам запрос не меняется и не расширяется.
+                if not res.fetched and res.complete and len(tags) == 1 and not tags[0].startswith("-"):
+                    hints = await tag_help.suggestions(source, tags[0], nsfw=channel_allows_nsfw(interaction),
+                                                      limit=5)
+                    hints = [h for h in hints if h != tags[0]]
+                    if hints:
+                        message += "\n💡 Возможно, ты имел в виду: " + ", ".join(f"`{h}`" for h in hints)
+                await interaction.followup.send(message, ephemeral=True)
+                return True
+            max_size = delivery.max_upload_size(interaction)
+            async def make_payload(post):
+                payload, reason = await delivery.build_booru_payload(source, post, display_tag, max_size)
+                return payload, reason
+            sent, reasons = await delivery.send_first_fitting(
+                memory, interaction, scope,
+                (p for p in res.candidates if cf.matches_query(p, tags)), make_payload,
+                timeout=max(0, deadline - time.monotonic()))
+            if sent is not None or reasons != {'duplicate'} or res.complete or res.stop_reason:
+                break
+            if time.monotonic() >= deadline:
+                reasons.add('timeout')
+                break
         status = texts.nothing_sent(display_tag, source.name, reasons) if sent is None else ""
         await send_next_panel(interaction, tags, source, cooldown, nsfw, status=status)
         return True
@@ -403,17 +422,21 @@ async def status_command(interaction: nextcord.Interaction):
     embed.add_field(name="Кэш в памяти",
                     value=f"Страниц: {len(sources._page_cache)} · индексов: {len(search._scans)}",
                     inline=False)
-    history = memory.history_status(channel_scope(interaction))
+    scope = channel_scope(interaction)
+    history = memory.history_status(scope)
+    sync = "сверена" if scope in _recovered_booru_channels else "сверка ещё не завершена"
     embed.add_field(name="История повторов в этом канале",
                     value=(f"База: `{history['database_id'][:12]}`\n"
                            f"ID показанных: {history['sent_ids']} · резервов: {history['pending_ids']} · "
                            f"дублей: {history['blocked_ids']}\n"
                            f"Визуальных отпечатков: {history['visuals']}\n"
+                           f"История Discord после запуска: {sync}\n"
                            "ID базы должен сохраняться после перезапуска. Счётчики ID — не число артов."),
                     inline=False)
-    last = diagnostics.last_search(channel_scope(interaction))
+    last = diagnostics.last_search(scope)
     if last:
-        result = ("приоритет ещё проверяется" if last["pending"] else
+        result = ("случайная выборка по ID" if last["sampled"] else
+                  "приоритет ещё проверяется" if last["pending"] else
                   "порядок подтверждён" if last["proven"] else "частичная выдача")
         value = (f'{last["site"]} · {last["elapsed_ms"]:.0f} мс\n'
                  f'Просмотрено: {last["fetched"]:,} · после фильтров: {last["allowed"]:,}\n{result}')

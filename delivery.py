@@ -24,11 +24,10 @@ logger = logging.getLogger("gelbooru_bot.delivery")
 
 MB = 1024 * 1024
 UPLOAD_MARGIN = 512 * 1024    # запас на embed и обёртку multipart
-MAX_DOWNLOAD_TRIES = 8        # попыток скачивания за вызов, НЕ глубина поиска
+MAX_DOWNLOAD_TRIES = 8        # неудачных скачиваний за вызов; дубли не расходуют лимит
 SEND_TIMEOUT = 180.0
 DISCORD_MAX_FILES = 10        # Discord принимает максимум 10 вложений в сообщении
 TG_DOWNLOAD_CONCURRENCY = 4   # файлы альбома Telegram качаются параллельно
-DISCORD_HISTORY_LIMIT = 300
 DISCORD_HISTORY_TIMEOUT = 8.0
 _BOORU_NAMES = {source.name.lower(): source.name
                 for source in (sources.Gelbooru, sources.Safebooru, sources.Konachan)}
@@ -77,14 +76,15 @@ def close_payload(payload: dict | None) -> None:
                 file.close()
 
 
-async def send_first_fitting(memory: ShownMemory, interaction, scope: str, candidates, make_payload):
+async def send_first_fitting(memory: ShownMemory, interaction, scope: str, candidates, make_payload,
+                             *, timeout: float | None = None):
     """Первый кандидат, который удалось скачать и отправить → (пост | None, причины)."""
     reasons: set[str] = set()
-    tries = 0
+    failures = 0
     try:
-        async with asyncio.timeout(SEND_TIMEOUT):
+        async with asyncio.timeout(SEND_TIMEOUT if timeout is None else timeout):
             for post in candidates:
-                if tries >= MAX_DOWNLOAD_TRIES:
+                if failures >= MAX_DOWNLOAD_TRIES:
                     break
                 ids = post_uids(post)
                 token = memory.reserve(scope, ids)
@@ -92,11 +92,11 @@ async def send_first_fitting(memory: ShownMemory, interaction, scope: str, candi
                     reasons.add("duplicate")
                     logger.info("[anti-repeat] заблокирован повтор %s в %s", post_uid(post), scope)
                     continue
-                tries += 1
                 payload, delivery_started = None, False
                 try:
                     payload, reason = await make_payload(post)
                     if payload is None:
+                        failures += 1
                         reasons.add(reason or "error")
                         memory.failed(scope, ids)
                         continue
@@ -121,6 +121,7 @@ async def send_first_fitting(memory: ShownMemory, interaction, scope: str, candi
                         if error.status < 500:
                             delivery_started = False   # явный отказ — не «неясная доставка»
                         if error.status == 413:
+                            failures += 1
                             reasons.add("too_big")
                             memory.failed(scope, ids)
                             continue
@@ -140,30 +141,52 @@ async def send_first_fitting(memory: ShownMemory, interaction, scope: str, candi
 # ── Booru ─────────────────────────────────────────────────────────────────────
 async def recover_booru_history(memory: ShownMemory, channel, scope: str,
                                 bot_id: int, application_id: int) -> bool:
-    """Recover IDs from our own public attachments when the local DB is missing entries."""
+    """Дочитать публикации бота от последнего сохранённого сообщения до конца канала."""
+    guild = getattr(channel, "guild", None)
+    member = getattr(guild, "me", None)
+    if member is not None:
+        if not channel.permissions_for(member).read_message_history:
+            logger.warning("[anti-repeat] нет права читать историю Discord %s", scope)
+            return False
     uids = set()
+    # Без явного курсора nextcord 3.2.0 повторяет первую сотню сообщений.
+    # Начинаем с самого старого, чтобы один ID служил и для Next, и для рестарта.
+    last_message_id = memory.history_checkpoint(scope)
+    scanned = 0
+    restored = 0
     try:
         async with asyncio.timeout(DISCORD_HISTORY_TIMEOUT):
-            async for message in channel.history(limit=DISCORD_HISTORY_LIMIT):
-                if message.author.id != bot_id and message.webhook_id != application_id:
-                    continue
-                for attachment in message.attachments:
-                    match = _BOORU_ATTACHMENT.fullmatch(attachment.filename)
-                    if match:
-                        site, post_id = match.groups()
-                        if site in _BOORU_NAMES:
-                            uids.add(f"{_BOORU_NAMES[site]}:{post_id}")
-                for embed in message.embeds:
-                    match = _BOORU_FOOTER.fullmatch(embed.footer.text or "")
-                    if match:
-                        site, post_id = match.groups()
-                        uids.add(f"{site}:{post_id}")
+            async for message in channel.history(limit=None, after=nextcord.Object(id=last_message_id),
+                                                 oldest_first=True):
+                if message.id <= last_message_id:
+                    logger.warning("[anti-repeat] Discord повторил страницу истории %s", scope)
+                    return False
+                scanned += 1
+                last_message_id = message.id
+                if message.author.id == bot_id or message.webhook_id == application_id:
+                    for attachment in message.attachments:
+                        match = _BOORU_ATTACHMENT.fullmatch(attachment.filename)
+                        if match:
+                            site, post_id = match.groups()
+                            if site in _BOORU_NAMES:
+                                uids.add(f"{_BOORU_NAMES[site]}:{post_id}")
+                    for embed in message.embeds:
+                        match = _BOORU_FOOTER.fullmatch(embed.footer.text or "")
+                        if match:
+                            site, post_id = match.groups()
+                            uids.add(f"{site}:{post_id}")
+                if scanned % 100 == 0:
+                    restored += memory.remember_many(scope, uids, discord_after=last_message_id)
+                    uids.clear()
     except (nextcord.HTTPException, TimeoutError) as error:
+        if scanned % 100:
+            memory.remember_many(scope, uids, discord_after=last_message_id)
         logger.warning("[anti-repeat] не удалось прочитать историю Discord %s: %s", scope, error)
         return False
-    restored = memory.remember_many(scope, uids)
-    logger.info("[anti-repeat] история Discord %s: найдено %d ID, восстановлено %d",
-                scope, len(uids), restored)
+    if scanned % 100:
+        restored += memory.remember_many(scope, uids, discord_after=last_message_id)
+    logger.info("[anti-repeat] история Discord %s: прочитано %d сообщений, восстановлено %d ID",
+                scope, scanned, restored)
     return True
 
 
