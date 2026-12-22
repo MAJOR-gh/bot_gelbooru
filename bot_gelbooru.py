@@ -31,7 +31,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(na
                     datefmt="%Y-%m-%d %H:%M:%S")
 logger = logging.getLogger("gelbooru_bot")
 
-VERSION = "3.6.2"
+VERSION = "3.6.3"
 POPULAR_SHARE = 0.30
 KANZAKI_HIDERI_IMAGE = os.path.join(config.BASE_DIR, "assets", "kanzaki_hideri.jpg")
 
@@ -263,13 +263,14 @@ async def run_booru_search(interaction, raw_tags: tuple, source, cooldown: Coold
     if not await defer_or_log(interaction, source.name, private=True, component=from_next):
         return False
 
-    display_tag = " + ".join(tags)
     scope = channel_scope(interaction)
     try:
         if not await ensure_history(interaction, scope, from_next):
             return True
         started = time.monotonic()
         deadline = started + delivery.SEND_TIMEOUT
+        tags = await tag_help.resolve_gelbooru_tags(source, tags)
+        display_tag = " + ".join(tags)
         # Один выбор на команду или Next. Если вся выборка оказалась дублями,
         # продолжаем гарантированный обход с сохранённого курсора.
         explore = isinstance(source, sources.Gelbooru) and random.random() >= POPULAR_SHARE
@@ -316,7 +317,7 @@ async def run_booru_search(interaction, raw_tags: tuple, source, cooldown: Coold
     except NotFound:
         logger.warning("[%s] интеракция протухла", source.name)
     except Exception:
-        logger.exception("[%s] ошибка поиска по `%s`", source.name, display_tag)
+        logger.exception("[%s] ошибка поиска по `%s`", source.name, " + ".join(tags))
         await delivery.safe_followup(interaction, texts.INTERNAL_ERROR, ephemeral=True)
     finally:
         # Initial slash acknowledgement is transient. Component callbacks use
@@ -413,6 +414,7 @@ async def tag_check(interaction: nextcord.Interaction,
         return
     await interaction.response.defer()
     try:
+        clean_tag, = await tag_help.resolve_gelbooru_tags(GELBOORU, [clean_tag])
         info = (await GELBOORU.tag_info([clean_tag])).get(clean_tag)
         count = int(info.get("count") or 0) if info else 0
         deprecated = bool(info) and str(info.get("type")) == "6"

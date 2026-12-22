@@ -365,7 +365,10 @@ def tag_is_kanzaki_hideri(tag: str) -> bool:
 
 
 # Канонические имена применяются одинаково к запросам и метаданным.
-QUERY_ALIASES = {"boobs": "breasts", "boob": "breasts", "butt": "ass"}
+QUERY_ALIASES = {
+    "boobs": "breasts", "boob": "breasts", "butt": "ass",
+    "blowjob": "fellatio", "blow_job": "fellatio",
+}
 
 
 def canonical_tag(tag: str) -> str:

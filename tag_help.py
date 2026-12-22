@@ -28,9 +28,11 @@ SAFE_TAGS = (
     "sky", "cloud", "sunset", "mountain", "flower",
 )
 _cache = OrderedDict()
+_aliases = OrderedDict()
 CACHE_TTL = 600.0
 CACHE_MAX = 128
 API_BUDGET = 1.0
+ALIAS_BUDGET = 3.0
 
 
 def normalize(value: str) -> tuple[str, str]:
@@ -43,6 +45,38 @@ def permitted(name: str) -> bool:
     return bool(re.fullmatch(r"[a-z0-9_()\-]+", name)) and len(name) <= 99 and not (
         cf.tag_is_blocked(name) or cf.tag_triggers_venti(name)
         or cf.tag_triggers_lgbt_joke(name) or cf.tag_is_kanzaki_hideri(name))
+
+
+async def resolve_gelbooru_tags(source, tags: list[str]) -> list[str]:
+    """Применять только явные соответствия сайта. При сбое оставить исходный запрос."""
+    if not isinstance(source, sources.Gelbooru) or not (source.api_key and source.user_id):
+        return tags
+
+    async def resolve(term):
+        prefix, name = normalize(term)
+        if name in COMMON_TAGS or name in cf.QUERY_ALIASES.values() or not permitted(name):
+            return term
+        hit = _aliases.get(name)
+        if hit and time.monotonic() - hit[0] < CACHE_TTL:
+            _aliases.move_to_end(name)
+            return prefix + hit[1]
+        try:
+            async with asyncio.timeout(ALIAS_BUDGET):
+                target = await source.alias_for(name)
+        except (sources.SourceError, TimeoutError):
+            return term
+        if not target or target.startswith("-") or not permitted(target):
+            target = name
+        now = time.monotonic()
+        _aliases[name] = (now, target)
+        _aliases.move_to_end(name)
+        if target != name:
+            _aliases.setdefault(target, (now, target))
+        while len(_aliases) > CACHE_MAX:
+            _aliases.popitem(last=False)
+        return prefix + target
+
+    return cf.clean_user_tags(await asyncio.gather(*(resolve(t) for t in tags)))
 
 
 def ranked(names, part: str, limit: int):

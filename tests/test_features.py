@@ -51,6 +51,7 @@ class FeatureTests(unittest.IsolatedAsyncioTestCase):
         self.env.start()
         search.clear_search_cache()
         tag_help._cache.clear()
+        tag_help._aliases.clear()
         diagnostics._health.clear()
         diagnostics._locks.clear()
         diagnostics._searches.clear()
@@ -439,14 +440,14 @@ class FeatureTests(unittest.IsolatedAsyncioTestCase):
 
         async def fetch(source, tags, page, cursor=None):
             requests.append((page, bool(cursor and cursor.by_id)))
-            return [post(i) for i in range(page * 100, page * 100 + 100)], 10000
+            return [post(i) for i in range(page * 100, page * 100 + 100)], 1100
 
         async def payload(source, p, display, max_size):
             return {"content": str(p["id"])}, ""
 
         first, second, third = Interaction(), Interaction(), Interaction()
         with (patch("bot_gelbooru.random.random", side_effect=[.2999, .30, .1]) as roll,
-              patch("search.random.randrange", return_value=9543),
+              patch("search.random.randrange", return_value=1043),
               patch("search.fetch_page", fetch), patch("delivery.build_booru_payload", payload)):
             await bot.run_booru_search(first, ("1girl",), self.source, bot.CooldownManager(5, 30))
             await first.followup.send.call_args.kwargs["view"].next_button.callback(second)
@@ -454,9 +455,9 @@ class FeatureTests(unittest.IsolatedAsyncioTestCase):
             await second.followup.send.call_args.kwargs["view"].next_button.callback(third)
         third.followup.send.call_args.kwargs["view"].stop()
         self.assertEqual(roll.call_count, 3)
-        self.assertEqual(requests, [(0, False), (0, True), (95, True)])
+        self.assertEqual(requests, [(0, False), (0, True), (10, True)])
         self.assertEqual(first.followup.send.call_args_list[0].kwargs["content"], "0")
-        self.assertIn(int(second.followup.send.call_args_list[0].kwargs["content"]), range(9500, 9600))
+        self.assertIn(int(second.followup.send.call_args_list[0].kwargs["content"]), range(1000, 1100))
         self.assertEqual(third.followup.send.call_args_list[0].kwargs["content"], "1")
 
     async def test_sample_beyond_20000_uses_id_not_score(self):
@@ -474,6 +475,55 @@ class FeatureTests(unittest.IsolatedAsyncioTestCase):
             result = await search.search(self.source, ["1girl"], set(), explore=True)
         self.assertTrue(result.sampled)
         self.assertEqual(result.candidates[0]["id"], 500)
+
+    async def test_medium_query_and_retry_never_request_pid_11(self):
+        requests = []
+        async def fetch(source, tags, page, cursor=None):
+            requests.append((page, cursor.before_id))
+            self.assertTrue(cursor.by_id)
+            if cursor.before_id:
+                return [post(3000, "sky")], 3000
+            return [post(10000 - page * 100 - i) for i in range(100)], 10000
+
+        with (patch("search.random.randint", return_value=3000),
+              patch("search.random.randrange", side_effect=lambda n: n - 1),
+              patch("search.fetch_page", fetch)):
+            result = await search.search(self.source, ["1girl"], set(), explore=True)
+        self.assertTrue(result.sampled)
+        self.assertEqual(requests, [(0, None), (0, 3001), (10, None)])
+
+    async def test_unexpected_deep_retries_by_id_and_remembers_limit(self):
+        requests = []
+        async def fetch(source, tags, page, cursor=None):
+            requests.append((page, cursor.before_id))
+            self.assertTrue(cursor.by_id)
+            if page >= 4:
+                raise sources.SourceError("deep", "earlier limit")
+            if cursor.before_id:
+                return [post(25), post(26)], 2
+            return [post(i) for i in range(100, 200)], 800
+
+        with (patch("search.random.randint", return_value=40),
+              patch("search.random.randrange", return_value=450),
+              patch("search.fetch_page", fetch)):
+            for _ in range(2):
+                result = await search.search(self.source, ["1girl"], {"m26"}, explore=True)
+                self.assertTrue(result.sampled)
+                self.assertEqual([p["id"] for p in result.candidates], [25])
+        self.assertEqual(requests, [(0, None), (4, None), (0, 41), (0, None), (0, 41)])
+
+    async def test_alias_matches_api_in_both_modes_and_as_an_exclusion(self):
+        tags = cf.clean_user_tags(["Blowjob", "blow job", "fellatio"])
+        self.assertEqual(tags, ["fellatio"])
+        self.assertEqual(cf.clean_user_tags(["-blowjob"]), ["-fellatio"])
+        self.assertFalse(cf.matches_query(post(3, "fellatio"), ["-blowjob"]))
+        self.assertFalse(cf.matches_query(post(4, "blow_job"), ["-fellatio"]))
+        rows = [post(i, "fellatio") for i in range(6)]
+        with patch("search.fetch_page", AsyncMock(return_value=(rows, len(rows)))):
+            for explore in (True, False):
+                result = await search.search(self.source, tags, {"m3"}, explore=explore)
+                self.assertEqual(result.sampled, explore)
+                self.assertEqual({p["id"] for p in result.candidates}, {0, 1, 2, 4, 5})
 
     async def test_sample_filters_by_tags_priority_and_history_after_reopen(self):
         scope = "discord:1:100"
@@ -691,6 +741,47 @@ class FeatureTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.stop_reason, "api_end_before_count")
         self.assertFalse(result.errors)
         self.assertEqual(result.candidates[0]["id"], 0)
+
+    async def test_exact_gelbooru_alias_is_cached_and_respects_direction(self):
+        source = sources.Gelbooru("example", "example")
+        def row(left, right):
+            return (f'<tr class="even"><td><a href="index.php?page=post&amp;s=list&amp;tags={left}">'
+                    f'{left}</a> <span>1</span> <b>&rarr;</b> '
+                    f'<a href="index.php?page=post&amp;s=list&amp;tags={right}">{right}</a></td></tr>')
+        html = ('<div id="aliases"><table>' + row("rain_clouds", "storm") +
+                row("weather", "clouds") + row("clouds", "cloud") + '</table></div>')
+        with patch("sources.fetch_text", AsyncMock(return_value=html)) as get:
+            for term in ("clouds", "-clouds"):
+                result = await tag_help.resolve_gelbooru_tags(source, [term, "rating:general", "sky*"])
+                self.assertEqual(result, [term.removesuffix("s"), "rating:general", "sky*"])
+            get.assert_awaited_once_with(source.URL, {"page": "alias", "s": "list", "search": "clouds"},
+                                         retries=1)
+
+    async def test_alias_timeout_blocked_target_and_other_sources_preserve_query(self):
+        source = sources.Gelbooru("example", "example")
+        with patch.object(source, "alias_for", AsyncMock(side_effect=[TimeoutError(), "ai_generated",
+                                                                     "rating:safe", "-unexpected"])):
+            for name in ("clouds", "other_tag", "tag_a", "tag_b"):
+                self.assertEqual(await tag_help.resolve_gelbooru_tags(source, [name]), [name])
+        with patch("sources.fetch_text", AsyncMock()) as fetch:
+            for site in (sources.Konachan(), sources.Safebooru()):
+                self.assertEqual(await tag_help.resolve_gelbooru_tags(site, ["clouds"]), ["clouds"])
+            fetch.assert_not_awaited()
+
+    async def test_alias_used_for_query_and_final_delivery_check(self):
+        source = sources.Gelbooru("example", "example")
+        interaction = Interaction()
+        async def fetch(site, tags, page, cursor=None):
+            self.assertEqual(tags, ["cloud"])
+            return [post(i, "cloud") for i in range(5)], 5
+        with (patch.object(source, "alias_for", AsyncMock(return_value="cloud")),
+              patch("search.fetch_page", fetch),
+              patch("delivery.build_booru_payload", AsyncMock(return_value=({"content":"new"}, ""))) as build):
+            await bot.run_booru_search(interaction, ("clouds",), source, bot.CooldownManager(5, 30),
+                                       nsfw=False)
+        build.assert_awaited_once()
+        self.assertEqual(build.await_args.args[2], "cloud")
+        interaction.followup.send.call_args.kwargs["view"].stop()
 
     async def test_fuzzy_local_spelling(self):
         hints = await tag_help.suggestions(self.source, "smille", nsfw=True)

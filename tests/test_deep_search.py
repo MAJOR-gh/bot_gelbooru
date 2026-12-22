@@ -49,7 +49,7 @@ class FakeSite:
 class Capped(sources.DapiSource):
     name = "Fake"
     URL = "https://fake.example/index.php"
-    max_offset = 300
+    max_offset = 200  # три страницы по 100, последняя начинается с позиции 200
 
     def normalize(self, p):
         return p
@@ -87,6 +87,48 @@ class DeepSearchTests(unittest.IsolatedAsyncioTestCase):
             result = await search.search(uncapped, ["1girl"], set(), exhaustive=True)
         self.assertTrue(result.complete)
         self.assertEqual(len(result.candidates), 800)
+        self.assertEqual(sum(page == 3 for page, _ in site.calls), 1)
+
+    async def test_gelbooru_switches_before_pid_11_across_multiple_segments(self):
+        source = sources.Gelbooru()
+        # На границах сегментов есть несколько страниц с одним score.
+        posts = [post(i, i // 231, "scenery") for i in range(1, 4201)]
+        site = FakeSite(posts, max_offset=1100)
+        with patch("search.fetch_page", site.fetch):
+            result = await search.search(source, ["scenery"], set(), exhaustive=True)
+        self.assertEqual(result.errors, [])
+        self.assertTrue(result.complete)
+        self.assertEqual(max(page for page, _ in site.calls), 10)
+        self.assertGreaterEqual(sum(page == 10 for page, _ in site.calls), 3)
+        self.assertTrue(any(c and c.before_id for _, c in site.calls))
+        self.assertEqual({p["id"] for p in result.candidates}, set(range(1, 4201)))
+
+    async def test_gelbooru_uses_request_limit_even_after_short_first_response(self):
+        source = sources.Gelbooru()
+        state = search._get_state(source, ["scenery"], False)
+        state.page_size = 30
+        state.next_page = 10
+        self.assertEqual(search._next_pages(source, state, 3), [10])
+        state.next_page = 11
+        self.assertEqual(search._next_pages(source, state, 3), [])
+
+    async def test_deep_on_first_page_of_score_segment_does_not_loop(self):
+        source = sources.Gelbooru()
+        state = search._get_state(source, ["scenery"], False)
+        state.cursor = sources.Cursor(below=55).as_dict()
+        state.frontier = 55
+        calls = []
+
+        async def fetch(source, tags, page, cursor=None):
+            calls.append(page)
+            if len(calls) > 1:
+                raise sources.SourceError("bad", "cursor loop")
+            raise sources.SourceError("deep", "first page rejected")
+
+        with patch("search.fetch_page", fetch):
+            result = await search.search(source, ["scenery"], set(), require_nudity=False)
+        self.assertEqual(calls, [0])
+        self.assertEqual(result.errors, ["deep"])
 
     async def test_progressive_calls_reach_past_cap_without_repeats(self):
         posts = [post(i, score=10_000 - i) for i in range(1, 801)]
@@ -131,7 +173,7 @@ class QueryTests(unittest.TestCase):
         self.assertTrue(p["tags"].startswith("1girl score:<12 sort:score -rating:general"))
         _, p = g.request(["1girl"], 0, sources.Cursor(bucket=12, before_id=500))
         self.assertTrue(p["tags"].startswith("1girl score:12 id:<500 sort:id:desc -rating:general"))
-        self.assertEqual(g.max_offset, 20_000)
+        self.assertEqual(g.max_offset, 1_000)
 
     def test_too_deep_text_is_distinct_error(self):
         with self.assertRaises(sources.SourceError) as ctx:

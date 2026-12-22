@@ -181,7 +181,15 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
         calls = []
         async def fetch(source, tags, page, cursor=None):
             calls.append(page)
-            return posts[page * cap:(page + 1) * cap], len(posts) if count else None
+            self.assertLessEqual(page, 10)
+            rows = posts
+            if cursor and cursor.bucket is not None:
+                rows = sorted((p for p in posts if p['score'] == cursor.bucket
+                               and (cursor.before_id is None or p['id'] < cursor.before_id)),
+                              key=lambda p: -p['id'])
+            elif cursor and cursor.below is not None:
+                rows = [p for p in posts if p['score'] < cursor.below]
+            return rows[page * cap:(page + 1) * cap], len(rows) if count else None
         return fetch, calls
 
     async def test_all_3200_posts_searchable(self):
@@ -191,7 +199,8 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result.complete)
         self.assertEqual(result.fetched, 3200)
         self.assertEqual(len(result.candidates), 3200)
-        self.assertIn(31, calls)
+        self.assertEqual(max(calls), 10)
+        self.assertGreaterEqual(calls.count(10), 2)
         self.assertEqual(result.candidates[-1]['id'], 3199)
 
     async def test_whole_pool_ranking_not_just_top_page(self):
@@ -222,7 +231,8 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
         with patch('search.fetch_page', fetch):
             result = await search.search(self.source, ['1girl'], set(), exhaustive=True)
         self.assertEqual(len(result.candidates), 3201)
-        self.assertIn(33, calls)
+        self.assertEqual(max(calls), 10)
+        self.assertEqual(result.stop_reason, "api_end")
         self.assertTrue(result.complete)
 
     async def test_server_caps_page_size(self):
@@ -262,11 +272,12 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_timeout_resumes_not_truncates(self):
         posts = [post(i) for i in range(3200)]
+        pages, _ = self.pages(posts)
         slow = True
         async def fetch(source, tags, page, cursor=None):
             if page > 0 and slow:
                 await asyncio.sleep(1)
-            return posts[page * 100:(page + 1) * 100], 3200
+            return await pages(source, tags, page, cursor)
         with patch('search.fetch_page', fetch), patch('search.SCAN_TIMEOUT', 0.2):
             result = await search.search(self.source, ['1girl'], set(), exhaustive=True)
             self.assertEqual(result.errors, ['scan_pending'])
@@ -595,7 +606,8 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
                     break
         self.assertTrue(result.candidates)
         self.assertEqual(result.candidates[0]['id'], 3199)
-        self.assertIn(31, calls)
+        self.assertEqual(max(calls), 10)
+        self.assertGreaterEqual(calls.count(10), 2)
         self.assertGreater(result.fetched, 600)
 
     async def test_unseen_indexed_posts_survive_later_api_error(self):
@@ -632,8 +644,10 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_count_underestimate_does_not_cut_search(self):
         posts = [post(i) for i in range(3200)]
+        pages, _ = self.pages(posts)
         async def fetch(source, tags, page, cursor=None):
-            return posts[page * 100:(page + 1) * 100], 150
+            rows, _ = await pages(source, tags, page, cursor)
+            return rows, 150
         with patch('search.fetch_page', fetch):
             result = await search.search(self.source, ['1girl'], set(), exhaustive=True)
         self.assertEqual(len(result.candidates), 3200)

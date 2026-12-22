@@ -83,6 +83,8 @@ def source_error(label: str, errors: list[str]) -> str:
         return f"❌ {label} отказал в доступе (нужен API-ключ или сайт заблокирован)."
     if "rate" in errors:
         return f"⏳ {label} ограничил частоту запросов — попробуй через минуту."
+    if "deep" in errors:
+        return f"⚠️ {label} ограничил глубину поиска. Попробуй уточнить запрос дополнительным тегом."
     if "bad" in errors or "incomplete" in errors:
         return f"⚠️ {label} вернул некорректную/неполную выдачу. Повторы запрещены; попробуй позже."
     return f"❌ {label} сейчас не отвечает. Попробуй позже."

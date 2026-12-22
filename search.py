@@ -8,7 +8,7 @@
   • При поиске с фокусом достаточно одного нового поста высшего приоритета.
     Если такого пока нет, показываем лучший доступный из просмотренных.
     Курсор сохраняется, даже когда исчерпан бюджет страниц или времени.
-  • Потолок пагинации (Gelbooru: pid*limit ≤ 20000) обходится курсором:
+  • При достижении предела pid используем курсор:
     все посты с score = frontier листаются по `id:<…`, затем `score:<frontier`.
     Так доступна вся выдача тега, хоть 5 тысяч, хоть 500 тысяч постов.
   • Ошибки API никогда не подменяются повтором уже показанного.
@@ -57,7 +57,7 @@ class SearchResult:
 
 
 _PERSISTED = ("next_page", "page_size", "total", "fetched", "complete", "stop_reason",
-              "cursor", "frontier", "seq")
+              "cursor", "frontier", "seq", "rejected_pid")
 
 
 @dataclass
@@ -65,6 +65,7 @@ class ScanState:
     index: SearchIndex
     page_size: int = 100
     next_page: int = 0               # pid внутри текущего сегмента
+    rejected_pid: int | None = None  # сайт отказал раньше ожидаемого предела
     cursor: dict | None = None       # Cursor.as_dict() или None (обычные страницы)
     frontier: int | None = None      # score последнего прочитанного поста
     seq: int = 0                     # сколько страниц прочитано (ключ журнала страниц)
@@ -113,6 +114,18 @@ class ScanState:
         self.next_page = 0
         self.save()
 
+    def page_limit(self, source: Source) -> int | None:
+        """Число прямых страниц. Для смещения важен limit запроса, не размер ответа."""
+        limit = self.rejected_pid
+        if source.max_offset is not None:
+            configured = source.max_offset // source.page_size + 1
+            limit = min(configured, limit) if limit is not None else configured
+        return limit
+
+    def note_deep(self, page: int) -> None:
+        if page > 0 and (self.rejected_pid is None or page < self.rejected_pid):
+            self.rejected_pid = page
+
 
 _scans: "OrderedDict[tuple, ScanState]" = OrderedDict()
 
@@ -148,8 +161,9 @@ def _next_pages(source: Source, state: ScanState, budget: int) -> list[int]:
     if state.in_bucket or state.next_page == 0:
         return [0] if state.in_bucket else [state.next_page]   # первая страница — одна
     last = state.next_page + budget
-    if source.max_offset:
-        last = min(last, source.max_offset // max(1, state.page_size))
+    limit = state.page_limit(source)
+    if limit is not None:
+        last = min(last, limit)
     return list(range(state.next_page, last))
 
 
@@ -196,8 +210,9 @@ async def _scan(source: Source, tags: list[str], state: ScanState, require_nudit
                     raise result
                 if isinstance(result, BaseException):
                     error = result if isinstance(result, SourceError) else SourceError("down", type(result).__name__)
-                    if (error.kind == "deep" and source.supports_cursor and not state.in_bucket
+                    if (error.kind == "deep" and page > 0 and source.supports_cursor and not state.in_bucket
                             and state.frontier is not None):
+                        state.note_deep(page)
                         logger.info("[%s] сайт не отдаёт pid=%s — перехожу на курсор score", source.name, page)
                         state.enter_bucket()
                         break
@@ -253,7 +268,7 @@ def _ingest(source, state: ScanState, page: int, posts: list[dict], count: int |
     return False
 
 
-async def _sample_gelbooru(source, tags, candidates, require_nudity):
+async def _sample_gelbooru(source, tags, candidates, require_nudity, state):
     """Случайная страница в порядке ID. Ни score, ни курсор основного обхода не участвуют."""
     by_id = Cursor(by_id=True)
     first, total = await fetch_page(source, tags, 0, by_id)
@@ -262,20 +277,23 @@ async def _sample_gelbooru(source, tags, candidates, require_nudity):
     groups = cf.focus_groups_for(tags)
     nudity = cf.requested_nudity_tags(groups)
     page_size = min(source.page_size, len(first))
-    max_pages = max(1, source.max_offset // source.page_size)
-    cap = max_pages * page_size
+    newest = max(to_int(p.get("id")) or 0 for p in first)
+
+    async def random_id_window():
+        if newest <= 0:
+            return first
+        pivot = random.randint(1, newest) + 1
+        rows, _ = await fetch_page(source, tags, 0, Cursor(by_id=True, before_id=pivot))
+        return rows
+
     previous_page = None
     scanned = allowed = 0
     # При плохой разметке или уже показанной странице даём выборке второй шанс.
     for attempt in range(2):
+        cap = state.page_limit(source) * page_size
         if attempt == 0 and (not total or total < 0 or total > cap):
             # Весь диапазон ID доступен даже за потолком pid. Плотность ID у тегов разная.
-            newest = max(to_int(p.get("id")) or 0 for p in first)
-            if newest > 0:
-                pivot = random.randint(1, newest) + 1
-                rows, _ = await fetch_page(source, tags, 0, Cursor(by_id=True, before_id=pivot))
-            else:
-                rows = first
+            rows = await random_id_window()
         else:
             # Случайная позиция, чтобы короткая последняя страница не получала лишний вес.
             limit = min(total, cap) if total and total > 0 else len(first)
@@ -287,7 +305,13 @@ async def _sample_gelbooru(source, tags, candidates, require_nudity):
                     break
                 page = (page + random.randrange(1, page_count)) % page_count
             previous_page = page
-            rows = first if not page else (await fetch_page(source, tags, page, by_id))[0]
+            try:
+                rows = first if not page else (await fetch_page(source, tags, page, by_id))[0]
+            except SourceError as error:
+                if error.kind != "deep":
+                    raise
+                state.note_deep(page)
+                rows = await random_id_window()
         scanned += len(rows)
         pool = {}
         for post in rows:
@@ -326,7 +350,7 @@ async def search(source: Source, tags: list[str], recent, *,
         async with asyncio.timeout(SCAN_TIMEOUT):
             if explore and isinstance(source, Gelbooru) and not exhaustive:
                 try:
-                    sample = await _sample_gelbooru(source, tags, candidates, require_nudity)
+                    sample = await _sample_gelbooru(source, tags, candidates, require_nudity, state)
                 except SourceError as error:
                     if error.kind in {"auth", "rate"}:
                         raise

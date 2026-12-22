@@ -7,11 +7,13 @@ import asyncio
 import json
 import logging
 import os
+import re
 import time
 import xml.etree.ElementTree as ET
 from collections import OrderedDict
 from dataclasses import dataclass
-from urllib.parse import urlsplit
+from html import unescape
+from urllib.parse import unquote_plus, urlsplit
 from weakref import WeakKeyDictionary
 
 import aiohttp
@@ -179,7 +181,7 @@ class Source:
     referer = ""
     page_size = 100
     ratings: frozenset = cf.NSFW_RATINGS
-    max_offset: int | None = None     # потолок pid*limit у сайта (None — нет)
+    max_offset: int | None = None     # максимальное начало страницы pid*limit включительно
     supports_cursor = False           # умеет ли сайт score:/id: метатеги без лимита тегов
 
     def request(self, tags: list[str], page: int, cursor: Cursor | None = None) -> tuple[str, dict]:
@@ -243,7 +245,7 @@ class Gelbooru(DapiSource):
     referer = "https://gelbooru.com/"
     URL = "https://gelbooru.com/index.php"
     server_tags = ("-rating:general",)
-    max_offset = 20_000          # глубже pid*limit Gelbooru отвечает «Too deep»
+    max_offset = 1_000           # при limit=100 запрашиваем только pid=0..10
 
     def __init__(self, api_key: str | None = None, user_id: str | None = None):
         self.api_key = api_key
@@ -257,6 +259,20 @@ class Gelbooru(DapiSource):
 
     def normalize(self, post):
         return slim(post, rating=(post.get("rating") or "").lower(), _site=self.name)
+
+    async def alias_for(self, name: str) -> str | None:
+        """Справочник возвращает и частичные совпадения, и обратные связи."""
+        async with _limiter(self):
+            page = await fetch_text(self.URL, {"page": "alias", "s": "list", "search": name},
+                                    retries=1)
+        table = unescape(page).partition('id="aliases"')[2].partition("</table>")[0]
+        for row in table.split("</tr>"):
+            if "→" not in row:
+                continue
+            links = re.findall(r'href="index\.php\?page=post&s=list&tags=([^"&]+)"', row)
+            if len(links) == 2 and unquote_plus(links[0]) == name:
+                return unquote_plus(links[1])
+        return None
 
 
 class Safebooru(DapiSource):
