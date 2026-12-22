@@ -31,7 +31,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(na
                     datefmt="%Y-%m-%d %H:%M:%S")
 logger = logging.getLogger("gelbooru_bot")
 
-VERSION = "3.6.3"
+VERSION = "3.6.4"
 POPULAR_SHARE = 0.30
 KANZAKI_HIDERI_IMAGE = os.path.join(config.BASE_DIR, "assets", "kanzaki_hideri.jpg")
 
@@ -166,19 +166,20 @@ def empty_result_text(res: search.SearchResult, display_tag: str, site: str) -> 
     return texts.nothing_found(display_tag, site)
 
 
-def next_view(interaction, raw_tags, source, cooldown, nsfw):
+def next_view(interaction, raw_tags, source, cooldown, nsfw, *, panel_label=None):
     async def advance(next_interaction):
-        return await run_booru_search(next_interaction, raw_tags, source, cooldown, nsfw=nsfw, from_next=True)
+        return await run_booru_search(next_interaction, raw_tags, source, cooldown, nsfw=nsfw,
+                                      from_next=True, panel_label=panel_label)
     return NextView(interaction.user.id, interaction.channel_id, advance)
 
 
-async def send_next_panel(interaction, tags, source, cooldown, nsfw, status=""):
-    view = next_view(interaction, tuple(tags), source, cooldown, nsfw)
+async def send_next_panel(interaction, tags, source, cooldown, nsfw, *, panel_label, status=""):
+    view = next_view(interaction, tuple(tags), source, cooldown, nsfw, panel_label=panel_label)
     try:
         view.message = await interaction.followup.send(
-            content=(status + "\n\n" if status else "") + f"Твой поиск: {' + '.join(tags)} · {source.name}\n"
+            content=(status + "\n\n" if status else "") + f"Твой поиск: {panel_label} · {source.name}\n"
             "Next отправит следующий результат в общий канал. Панель действует 10 минут.",
-            view=view, ephemeral=True, wait=True)
+            view=view, ephemeral=True, wait=True, allowed_mentions=nextcord.AllowedMentions.none())
     except Exception:
         view.stop()
         raise
@@ -242,7 +243,7 @@ async def ensure_history(interaction, scope, from_next):
 
 
 async def run_booru_search(interaction, raw_tags: tuple, source, cooldown: CooldownManager,
-                           *, nsfw: bool = True, from_next: bool = False):
+                           *, nsfw: bool = True, from_next: bool = False, panel_label: str | None = None):
     """Общая логика /gelbooru, /konachan, /safebooru (nsfw=False — без NSFW и наготы)."""
     if nsfw and not channel_allows_nsfw(interaction):
         await interaction.response.send_message(texts.NSFW_ONLY, ephemeral=True)
@@ -251,6 +252,9 @@ async def run_booru_search(interaction, raw_tags: tuple, source, cooldown: Coold
     if not tags:
         await interaction.response.send_message(texts.NO_TAGS, ephemeral=True)
         return False
+    # Next продолжает поиск по уже разрешённым тегам. Исходный ввод нужен только для подписи.
+    if panel_label is None:
+        panel_label = " + ".join(t.strip() for t in raw_tags if t and t.strip())
     verdict = tag_verdict(tags)
     if verdict == "blocked":                 # тихо, только автору, без траты кулдауна
         await answer_verdict(interaction, verdict)
@@ -282,7 +286,8 @@ async def run_booru_search(interaction, raw_tags: tuple, source, cooldown: Coold
                 pending = "scan_pending" in res.errors
                 text = (texts.scan_pending(res.fetched, res.total) if pending
                         else texts.source_error(source.name, res.errors))
-                kwargs = {"view": next_view(interaction, tuple(tags), source, cooldown, nsfw)} if pending else {}
+                kwargs = {"view": next_view(interaction, tuple(tags), source, cooldown, nsfw,
+                                            panel_label=panel_label)} if pending else {}
                 message = await interaction.followup.send(text, ephemeral=True, **kwargs)
                 if pending:
                     kwargs["view"].message = message
@@ -312,7 +317,7 @@ async def run_booru_search(interaction, raw_tags: tuple, source, cooldown: Coold
                 reasons.add('timeout')
                 break
         status = texts.nothing_sent(display_tag, source.name, reasons) if sent is None else ""
-        await send_next_panel(interaction, tags, source, cooldown, nsfw, status=status)
+        await send_next_panel(interaction, tags, source, cooldown, nsfw, panel_label=panel_label, status=status)
         return True
     except NotFound:
         logger.warning("[%s] интеракция протухла", source.name)

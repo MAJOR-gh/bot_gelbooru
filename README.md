@@ -1,4 +1,4 @@
-# Gelbooru Discord Bot (v3.6.3)
+# Gelbooru Discord Bot (v3.6.4)
 
 Discord-бот на `nextcord`: ищет арты по тегам на booru-сайтах и в
 Telegram-каналах и присылает картинки / GIF / видео. История показов общая

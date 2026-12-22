@@ -611,6 +611,24 @@ class FeatureTests(unittest.IsolatedAsyncioTestCase):
                 await search.search(source, ["landscape"], set(), explore=True)
             sample.assert_not_awaited()
 
+    async def test_next_keeps_input_label_separate_from_search_after_pending(self):
+        first, pending, last = Interaction(), Interaction(), Interaction()
+        results = [search.SearchResult([post(1, "fellatio")]),
+                   search.SearchResult([], errors=["scan_pending"]),
+                   search.SearchResult([post(2, "fellatio")])]
+        with (patch("search.search", AsyncMock(side_effect=results)) as find,
+              patch("delivery.build_booru_payload", AsyncMock(return_value=({"content": "art"}, "")))):
+            await bot.run_booru_search(first, ("blowjob", None, "-Long Hair", ""),
+                                       self.source, bot.CooldownManager(5, 30))
+            await first.followup.send.call_args.kwargs["view"].next_button.callback(pending)
+            await pending.followup.send.call_args.kwargs["view"].next_button.callback(last)
+        self.assertEqual([call.args[1] for call in find.await_args_list],
+                         [["fellatio", "-long_hair"]] * 3)
+        for interaction in (first, last):
+            panel = interaction.followup.send.call_args.kwargs
+            self.assertEqual(panel["content"].splitlines()[0], "Твой поиск: blowjob + -Long Hair · Gelbooru")
+        last.followup.send.call_args.kwargs["view"].stop()
+
     async def test_next_sends_different_art_and_keeps_query(self):
         rows = [post(i) for i in range(100)]
         async def fetch(source, tags, page, cursor=None):
@@ -781,6 +799,7 @@ class FeatureTests(unittest.IsolatedAsyncioTestCase):
                                        nsfw=False)
         build.assert_awaited_once()
         self.assertEqual(build.await_args.args[2], "cloud")
+        self.assertIn("Твой поиск: clouds · Gelbooru", interaction.followup.send.call_args.kwargs["content"])
         interaction.followup.send.call_args.kwargs["view"].stop()
 
     async def test_fuzzy_local_spelling(self):
